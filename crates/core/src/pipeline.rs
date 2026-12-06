@@ -20,12 +20,10 @@ use image::codecs::{
     tiff::TiffEncoder, webp::WebPEncoder,
 };
 use image::metadata::Orientation;
-use image::{
-    DynamicImage, ExtendedColorType, ImageDecoder, ImageEncoder, ImageError, RgbaImage, imageops,
-};
+use image::{DynamicImage, ExtendedColorType, ImageDecoder, ImageEncoder, ImageError, RgbaImage};
 
 use crate::probe::{corrupt, le16, le32, png_ihdr_dims};
-use crate::{ForgeError, Format, Limits, Options, color, probe, svg};
+use crate::{ForgeError, Format, Limits, Options, color, probe, resize, svg};
 
 /// PNG decoder budget for everything except the pixel buffer (metadata chunks, `iCCP`
 /// inflation, row buffers): 8 MiB plus two output rows.
@@ -34,6 +32,10 @@ const PNG_META_BUDGET: u64 = 8 << 20;
 const ICO_MAX_SIDE: u32 = 256;
 const AVIF_SPEED: u8 = 6;
 const GIF_SPEED: i32 = 10;
+/// AVIF output is refused above this many pixels (and above `Limits::max_pixels`).
+pub const AVIF_MAX_ENCODE_PIXELS: u64 = 16_000_000;
+/// Slack on top of the GIF screen buffer for the decoder's own small allocations.
+const GIF_ALLOC_MARGIN: u64 = 64 << 10;
 
 /// Allocation budget for one decoded image: two RGBA8 buffers of `max_pixels`
 /// (or one RGBA16).
@@ -162,6 +164,27 @@ fn decode_png(bytes: &[u8], format: Format, limits: &Limits) -> Result<Decoded, 
     d.set_limits(decoder_limits(limits))
         .map_err(|e| decode_error(e, format))?;
     finish(d, format, limits)
+}
+
+/// GIF: `dimensions()` (and the probe) report the logical screen, but `image` decodes a
+/// first frame that does not fit the screen into a separate frame-sized buffer, reserved
+/// only against `max_alloc`. So the first frame's own size is checked against the pixel
+/// limit, and the decoder's allocation budget is capped at the screen buffer: a frame
+/// larger than the screen fails before its buffer is allocated.
+fn decode_gif(bytes: &[u8], limits: &Limits) -> Result<Decoded, ForgeError> {
+    let (fw, fh) = probe::gif_first_frame_dims(bytes).ok_or_else(|| corrupt("gif data invalid"))?;
+    check_pixels(fw, fh, limits)?;
+    let mut reader = image::ImageReader::with_format(Cursor::new(bytes), image::ImageFormat::Gif);
+    reader.limits(decoder_limits(limits));
+    let mut d = reader
+        .into_decoder()
+        .map_err(|e| decode_error(e, Format::Gif))?;
+    let (w, h) = d.dimensions();
+    check_pixels(w, h, limits)?;
+    let mut l = decoder_limits(limits);
+    l.max_alloc = Some((u64::from(w) * u64::from(h) * 4).saturating_add(GIF_ALLOC_MARGIN));
+    d.set_limits(l).map_err(|e| decode_error(e, Format::Gif))?;
+    finish(d, Format::Gif, limits)
 }
 
 fn decode_ico(bytes: &[u8], limits: &Limits) -> Result<Decoded, ForgeError> {
@@ -317,7 +340,8 @@ fn fit(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
     }
 }
 
-fn resize(img: RgbaImage, opts: &Options) -> RgbaImage {
+/// The box the output must fit in (ICO targets are capped at 256x256).
+fn target_box(opts: &Options) -> (u32, u32) {
     let (mut mw, mut mh) = (
         opts.max_width.unwrap_or(u32::MAX),
         opts.max_height.unwrap_or(u32::MAX),
@@ -326,13 +350,27 @@ fn resize(img: RgbaImage, opts: &Options) -> RgbaImage {
         mw = mw.min(ICO_MAX_SIDE);
         mh = mh.min(ICO_MAX_SIDE);
     }
+    (mw, mh)
+}
+
+/// Fit into the target box with a streaming Lanczos3 (no full-size float temporary).
+fn resize(img: RgbaImage, opts: &Options) -> Result<RgbaImage, ForgeError> {
+    let (mw, mh) = target_box(opts);
     let (w, h) = img.dimensions();
     let (nw, nh) = fit(w, h, mw, mh);
     if (nw, nh) == (w, h) {
-        img
+        Ok(img)
     } else {
-        imageops::resize(&img, nw, nh, imageops::FilterType::Lanczos3)
+        resize::lanczos3_rgba(&img, nw, nh)
     }
+}
+
+/// AVIF encoding (rav1e) is slow: seconds per megapixel natively, more in wasm.
+fn check_avif_size(w: u32, h: u32, cap: u64) -> Result<(), ForgeError> {
+    if u64::from(w) * u64::from(h) > cap {
+        return Err(ForgeError::Encode("image too large for avif"));
+    }
+    Ok(())
 }
 
 /// Decode, orient, colour-manage and resize untrusted bytes into RGBA8 sRGB pixels.
@@ -345,9 +383,10 @@ pub fn prepare(bytes: &[u8], opts: &Options, limits: &Limits) -> Result<RgbaImag
                 write: false,
             });
         }
-        Format::Svg => return Ok(resize(svg::rasterize(bytes, opts, limits)?, opts)),
+        Format::Svg => return resize(svg::rasterize(bytes, opts, limits)?, opts),
         Format::Ico => decode_ico(bytes, limits)?,
         Format::Png => decode_png(bytes, Format::Png, limits)?,
+        Format::Gif => decode_gif(bytes, limits)?,
         f => decode_generic(bytes, f, limits)?,
     };
     let mut rgba = decoded.rgba;
@@ -357,7 +396,7 @@ pub fn prepare(bytes: &[u8], opts: &Options, limits: &Limits) -> Result<RgbaImag
         rgba = dynimg.into_rgba8(); // still Rgba8: no conversion
     }
     let rgba = color::to_srgb(rgba, decoded.icc);
-    Ok(resize(rgba, opts))
+    resize(rgba, opts)
 }
 
 /// Pixels the browser decoded (AVIF): check the limit and the buffer size, then resize.
@@ -374,7 +413,7 @@ pub fn prepare_rgba(
     if img.as_raw().len() as u64 != u64::from(width) * u64::from(height) * 4 {
         return Err(corrupt("rgba buffer size mismatch"));
     }
-    Ok(resize(img, opts))
+    resize(img, opts)
 }
 
 /// Straight-alpha RGBA -> RGB composited onto `bg`.
@@ -431,9 +470,7 @@ pub fn encode(img: &RgbaImage, opts: &Options) -> Result<Vec<u8>, ForgeError> {
             WebPEncoder::new_lossless(&mut out).write_image(rgba, w, h, ExtendedColorType::Rgba8)
         }
         Format::Avif => {
-            if u64::from(w) * u64::from(h) > Limits::default().max_pixels {
-                return Err(ForgeError::Encode("image too large for avif"));
-            }
+            check_avif_size(w, h, AVIF_MAX_ENCODE_PIXELS)?;
             AvifEncoder::new_with_speed_quality(&mut out, AVIF_SPEED, q).write_image(
                 rgba,
                 w,
@@ -471,6 +508,27 @@ pub fn encode(img: &RgbaImage, opts: &Options) -> Result<Vec<u8>, ForgeError> {
 }
 
 /// `encode(&prepare(..)?, opts)`.
+///
+/// AVIF targets are refused with `Encode("image too large for avif")` when the output
+/// would exceed `min(limits.max_pixels, AVIF_MAX_ENCODE_PIXELS)`; for raster input this is
+/// decided from the header (and the resize box) before anything is decoded.
 pub fn convert(bytes: &[u8], opts: &Options, limits: &Limits) -> Result<Vec<u8>, ForgeError> {
-    encode(&prepare(bytes, opts, limits)?, opts)
+    let avif_cap = limits.max_pixels.min(AVIF_MAX_ENCODE_PIXELS);
+    if opts.target == Format::Avif {
+        let p = probe(bytes, limits)?;
+        if p.format != Format::Svg {
+            // EXIF orientation may swap the sides, so take the smaller of both fits.
+            let (mw, mh) = target_box(opts);
+            let area = |(w, h): (u32, u32)| u64::from(w) * u64::from(h);
+            let a = area(fit(p.width, p.height, mw, mh)).min(area(fit(p.height, p.width, mw, mh)));
+            if a > avif_cap {
+                return Err(ForgeError::Encode("image too large for avif"));
+            }
+        }
+    }
+    let img = prepare(bytes, opts, limits)?;
+    if opts.target == Format::Avif {
+        check_avif_size(img.width(), img.height(), avif_cap)?;
+    }
+    encode(&img, opts)
 }

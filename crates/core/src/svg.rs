@@ -36,6 +36,23 @@ const MAX_USE: usize = 1000;
 const MAX_EXPANDED: u64 = 400_000;
 /// Cap on nodes of the final usvg tree.
 const MAX_TREE_NODES: u64 = 200_000;
+/// SVG raster canvas cap, on top of `Limits::max_pixels`.
+pub(crate) const SVG_MAX_CANVAS_PIXELS: u64 = 16_000_000;
+const MAX_CSS_RULES: u64 = 2000;
+const MAX_CSS_MATCHES: u64 = 10_000_000;
+/// Painted area (sum of clipped path bounding boxes) per canvas pixel.
+const MAX_FILL_FACTOR: f64 = 20.0;
+const MAX_FILL_AREA: f64 = 1e9;
+/// Dash intervals tiny-skia would generate (path length / period x entries, summed).
+const MAX_DASHES: f64 = 1e6;
+/// Filter work in "pixel operations": weights calibrated from native release timings
+/// (turbulence ~90 ns per pixel-octave, morphology ~5 ns per pixel-tap), so the cap is
+/// roughly 1.5 s of filter work natively.
+const MAX_FILTER_OPS: f64 = 1e9;
+const OPS_TURBULENCE_PER_OCTAVE: f64 = 60.0;
+const OPS_CONVOLVE_PER_TAP: f64 = 2.0;
+const OPS_MORPHOLOGY_PER_TAP: f64 = 4.0;
+const OPS_OTHER_PRIMITIVE: f64 = 8.0;
 
 pub(crate) fn rasterize(
     bytes: &[u8],
@@ -75,6 +92,10 @@ pub(crate) fn rasterize(
 
     let size = tree.size();
     let (cw, ch) = canvas(size.width(), size.height(), opts.svg_width)?;
+    let limits = &Limits {
+        max_pixels: limits.max_pixels.min(SVG_MAX_CANVAS_PIXELS),
+        ..*limits
+    };
     crate::pipeline::check_pixels(cw, ch, limits)?;
     let sx = f64::from(cw) / f64::from(size.width());
     let sy = f64::from(ch) / f64::from(size.height());
@@ -211,6 +232,7 @@ fn check_references(doc: &roxmltree::Document) -> Result<(), ForgeError> {
     let mut index = vec![usize::MAX; nodes.len()];
     let mut ids: HashMap<&str, usize> = HashMap::new();
     let mut uses = 0usize;
+    let mut css_rules = 0u64;
     let mut css_targets: Vec<&str> = Vec::new();
     let mut elements = 0u64;
     let mut vertices = 0u64;
@@ -231,6 +253,9 @@ fn check_references(doc: &roxmltree::Document) -> Result<(), ForgeError> {
             "style" => {
                 for t in n.children().filter_map(|c| c.text()) {
                     css_targets.extend(url_ids(t));
+                    // every rule has a `{`; an upper bound is enough here
+                    let rules = t.bytes().filter(|&c| c == b'{').count();
+                    css_rules = css_rules.saturating_add(u64::try_from(rules).unwrap_or(u64::MAX));
                 }
             }
             _ => {}
@@ -238,6 +263,10 @@ fn check_references(doc: &roxmltree::Document) -> Result<(), ForgeError> {
     }
     if uses > MAX_USE {
         return Err(corrupt("svg has too many use elements"));
+    }
+    // usvg matches every CSS rule against every element.
+    if css_rules > MAX_CSS_RULES || css_rules.saturating_mul(elements) > MAX_CSS_MATCHES {
+        return Err(corrupt("svg too complex"));
     }
     let edges_of = |i: usize| -> Vec<(usize, u64)> {
         let Some(n) = nodes.get(i) else {
@@ -360,6 +389,123 @@ fn check_references(doc: &roxmltree::Document) -> Result<(), ForgeError> {
     Ok(())
 }
 
+/// Upper bound on a path's length in its own coordinates (control polygons for curves).
+fn path_length(p: &tiny_skia::Path) -> f64 {
+    use tiny_skia::PathSegment as S;
+    let d = |a: tiny_skia::Point, b: tiny_skia::Point| {
+        (f64::from(b.x) - f64::from(a.x)).hypot(f64::from(b.y) - f64::from(a.y))
+    };
+    let zero = tiny_skia::Point::zero();
+    let (mut cur, mut start, mut len) = (zero, zero, 0.0f64);
+    for seg in p.segments() {
+        match seg {
+            S::MoveTo(p) => {
+                cur = p;
+                start = p;
+            }
+            S::LineTo(p) => {
+                len += d(cur, p);
+                cur = p;
+            }
+            S::QuadTo(a, p) => {
+                len += d(cur, a) + d(a, p);
+                cur = p;
+            }
+            S::CubicTo(a, b, p) => {
+                len += d(cur, a) + d(a, b) + d(b, p);
+                cur = p;
+            }
+            S::Close => {
+                len += d(cur, start);
+                cur = start;
+            }
+        }
+    }
+    len
+}
+
+/// Running totals for the static render-cost bounds.
+struct Budget {
+    canvas_w: f64,
+    canvas_h: f64,
+    sx: f64,
+    sy: f64,
+    fill_area: f64,
+    fill_cap: f64,
+    dashes: f64,
+    filter_ops: f64,
+}
+
+impl Budget {
+    fn exceeded(&self) -> bool {
+        !(self.fill_area <= self.fill_cap
+            && self.dashes <= MAX_DASHES
+            && self.filter_ops <= MAX_FILTER_OPS)
+    }
+
+    /// Bounding box in canvas pixels, clipped to the canvas.
+    fn clipped_area(&self, r: tiny_skia::Rect) -> f64 {
+        let span = |lo: f32, hi: f32, s: f64, max: f64| {
+            let (a, b) = (
+                (f64::from(lo) * s).clamp(0.0, max),
+                (f64::from(hi) * s).clamp(0.0, max),
+            );
+            (b - a).max(0.0)
+        };
+        span(r.left(), r.right(), self.sx, self.canvas_w)
+            * span(r.top(), r.bottom(), self.sy, self.canvas_h)
+    }
+
+    fn path(&mut self, p: &usvg::Path) {
+        let bbox = if p.stroke().is_some() {
+            p.abs_stroke_bounding_box()
+        } else {
+            p.abs_bounding_box()
+        };
+        // At least one pixel of work per path, even when it is off-canvas.
+        self.fill_area += self.clipped_area(bbox).max(1.0);
+        if let Some(dash) = p.stroke().and_then(|s| s.dasharray()) {
+            let period: f64 = dash.iter().map(|v| f64::from(v.abs())).sum();
+            let len = path_length(p.data());
+            // every dash-array entry is one interval per period
+            let per_period = dash.len() as f64;
+            self.dashes += if period > 0.0 {
+                len / period * per_period
+            } else {
+                f64::INFINITY
+            };
+        }
+    }
+
+    /// Filter work for one filtered layer of `lw` x `lh` pixels drawn with `ts`.
+    fn filter(&mut self, f: &usvg::filter::Filter, ts: tiny_skia::Transform, lw: f64, lh: f64) {
+        use usvg::filter::Kind as K;
+        let px = lw * lh;
+        let (ax, ay) = ts.get_scale();
+        let (ax, ay) = (f64::from(ax), f64::from(ay));
+        for p in f.primitives() {
+            self.filter_ops += match p.kind() {
+                K::Turbulence(t) => px * f64::from(t.num_octaves()) * OPS_TURBULENCE_PER_OCTAVE,
+                K::Morphology(m) => {
+                    // resvg: window min(ceil(r) * 2, side) per axis, per pixel
+                    let wx = ((f64::from(m.radius_x().get()) * ax).ceil() * 2.0)
+                        .min(lw)
+                        .max(1.0);
+                    let wy = ((f64::from(m.radius_y().get()) * ay).ceil() * 2.0)
+                        .min(lh)
+                        .max(1.0);
+                    px * wx * wy * OPS_MORPHOLOGY_PER_TAP
+                }
+                K::ConvolveMatrix(c) => {
+                    let taps = f64::from(c.matrix().columns()) * f64::from(c.matrix().rows());
+                    px * taps.max(1.0) * OPS_CONVOLVE_PER_TAP
+                }
+                _ => px * OPS_OTHER_PRIMITIVE,
+            };
+        }
+    }
+}
+
 /// Bounds the usvg tree size and resvg's own allocations: each isolated group renders
 /// into a layer (up to 5x5 canvases in resvg), plus one clip and one mask pixmap of that
 /// size and a result per filter primitive; every pattern fill renders a tile pixmap. The
@@ -389,6 +535,17 @@ fn check_raster_cost(
         side(w).saturating_mul(side(h))
     };
     let mut cost = canvas;
+    let canvas_f = canvas as f64;
+    let mut b = Budget {
+        canvas_w: f64::from(cw),
+        canvas_h: f64::from(ch),
+        sx,
+        sy,
+        fill_area: 0.0,
+        fill_cap: (canvas_f * MAX_FILL_FACTOR).min(MAX_FILL_AREA),
+        dashes: 0.0,
+        filter_ops: 0.0,
+    };
     let mut nodes = 0u64;
     let mut stack: Vec<&usvg::Group> = vec![tree.root()];
     while let Some(g) = stack.pop() {
@@ -420,7 +577,17 @@ fn check_raster_cost(
                             stack.push(m.root());
                             mask = m.mask();
                         }
+                        // layer side lengths as resvg allocates them (capped at 5 canvases)
+                        let lw = (f64::from(bb.width()) * sx + 4.0)
+                            .min(5.0 * b.canvas_w)
+                            .max(1.0);
+                        let lh = (f64::from(bb.height()) * sy + 4.0)
+                            .min(5.0 * b.canvas_h)
+                            .max(1.0);
+                        let ts = tiny_skia::Transform::from_scale(sx as f32, sy as f32)
+                            .pre_concat(c.abs_transform());
                         for f in c.filters() {
+                            b.filter(f, ts, lw, lh);
                             let n = u64::try_from(f.primitives().len()).unwrap_or(u64::MAX);
                             mult = mult.saturating_add(n.saturating_add(2));
                             for p in f.primitives() {
@@ -434,6 +601,7 @@ fn check_raster_cost(
                     stack.push(c);
                 }
                 usvg::Node::Path(p) => {
+                    b.path(p);
                     let paints = [p.fill().map(|f| f.paint()), p.stroke().map(|s| s.paint())];
                     for paint in paints.into_iter().flatten() {
                         if let usvg::Paint::Pattern(pat) = paint {
@@ -451,7 +619,7 @@ fn check_raster_cost(
                 // No image loading and no text: nothing else allocates pixmaps.
                 usvg::Node::Image(_) | usvg::Node::Text(_) => {}
             }
-            if cost > budget {
+            if cost > budget || b.exceeded() {
                 return Err(corrupt("svg too complex to render"));
             }
         }

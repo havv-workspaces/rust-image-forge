@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
-use image_forge_core::{ForgeError, Format, Limits, Options, convert};
+use image_forge_core::{ForgeError, Format, Limits, Options, convert, prepare_rgba};
 
 struct Counting;
 static CUR: AtomicUsize = AtomicUsize::new(0);
@@ -80,14 +80,37 @@ fn measure(input: &[u8], target: Format) -> Measured {
 
 const MIB: usize = 1 << 20;
 
-/// The probe and the decoder read the same JPEG header here, so this proves that the
-/// refusal happens from header data with no pixel-sized allocation (a few MiB at most).
+/// Real divergence: a GIF's logical screen (what probe and `GifDecoder::dimensions()`
+/// report) is 1x1, but its first frame claims far more. The frame must be refused before
+/// any frame-sized buffer is allocated. (For PNG/JPEG/etc. probe and decoder read the
+/// same header, so no divergent input exists there; SVG and ICO have their own tests.)
 #[test]
 fn limits_use_real_decoder_size_not_probe() {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let jpg = fixtures::jpeg_with_sof_dims(20_000, 20_000);
-    assert!(jpg.len() < 4096);
-    let m = measure(&jpg, Format::Png);
+    let gif = fixtures::gif_with_big_frame(10_000, 9_999);
+    assert_eq!(gif.len(), 35);
+    let p = image_forge_core::probe(&gif, &Limits::default()).unwrap();
+    assert_eq!((p.width, p.height), (1, 1));
+    let m = measure(&gif, Format::Png);
+    assert_eq!(
+        m.result,
+        Err(ForgeError::TooManyPixels { pixels: 99_990_000 })
+    );
+    assert!(m.peak < 4 * MIB, "peak {} bytes", m.peak);
+}
+
+#[test]
+fn gif_frame_larger_than_screen_is_refused_before_allocation() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // 4000x4000 is within max_pixels but far larger than the 1x1 screen
+    let m = measure(&fixtures::gif_with_big_frame(4000, 4000), Format::Png);
+    assert_eq!(
+        m.result.as_ref().map_err(|e| e.code()).err(),
+        Some("corrupt")
+    );
+    assert!(m.peak < 4 * MIB, "peak {} bytes", m.peak);
+    // a JPEG whose header is over the limit is refused from the header too
+    let m = measure(&fixtures::jpeg_with_sof_dims(20_000, 20_000), Format::Png);
     assert_eq!(
         m.result,
         Err(ForgeError::TooManyPixels {
@@ -95,6 +118,55 @@ fn limits_use_real_decoder_size_not_probe() {
         })
     );
     assert!(m.peak < 4 * MIB, "peak {} bytes", m.peak);
+}
+
+fn measure_resize(w: u32, h: u32, max_width: u32) -> (usize, (u32, u32)) {
+    let src = vec![128u8; (w * h * 4) as usize];
+    let opts = Options {
+        max_width: Some(max_width),
+        ..Options::default()
+    };
+    let base = CUR.load(Relaxed);
+    PEAK.store(base, Relaxed);
+    let img = prepare_rgba(src, w, h, &opts, &Limits::default()).unwrap();
+    // `base` already includes the source buffer, which prepare_rgba consumes
+    (PEAK.load(Relaxed) - base, img.dimensions())
+}
+
+/// Resize memory: at most the destination RGBA buffer plus O(row) scratch on top of the
+/// source (no full-size float intermediate).
+#[test]
+fn resize_adds_only_destination_plus_rows() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for (w, h, mw) in [(2000u32, 1500u32, 1999u32), (2000, 1500, 250)] {
+        let (peak, (dw, dh)) = measure_resize(w, h, mw);
+        let dest = dw as usize * dh as usize * 4;
+        println!("resize {w}x{h} -> {dw}x{dh}: peak +{peak} bytes (dest {dest})");
+        assert!(
+            peak <= dest + 2 * MIB,
+            "{w}x{h} -> {dw}x{dh}: peak {peak}, dest {dest}"
+        );
+    }
+}
+
+/// Release-only measurement for the 8000x6000 case:
+/// `cargo test --release --test pipeline_alloc -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn resize_8000x6000_peak() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for mw in [7999u32, 1000] {
+        let start = Instant::now();
+        let (peak, (dw, dh)) = measure_resize(8000, 6000, mw);
+        let dest = dw as usize * dh as usize * 4;
+        println!(
+            "resize 8000x6000 -> {dw}x{dh}: peak +{:.1} MiB (dest {:.1} MiB), {:?}",
+            peak as f64 / MIB as f64,
+            dest as f64 / MIB as f64,
+            start.elapsed()
+        );
+        assert!(peak <= dest + 8 * MIB);
+    }
 }
 
 #[test]

@@ -12,5 +12,7 @@ Work in progress.
 - SVG input: `<text>` is not rendered (no fonts are bundled), and external or embedded images (`<image>`) are never loaded. Documents with DTD entities, very deep nesting, reference cycles or heavy `<use>`/marker expansion are refused.
 - TGA files without the v2 footer cannot be detected (TGA has no magic bytes); TGA output always carries the footer.
 - ICO output is capped at 256x256.
+- AVIF output is limited to 16 megapixels (encoding is slow); larger images must be resized first.
+- SVG input is rasterised at the requested width (default 1024 px) on a canvas of at most 16 megapixels; documents whose filters, painted area, dashes or style sheets would be too expensive to render are refused.
 
 Vietnamese version: [README.vi.md](README.vi.md)

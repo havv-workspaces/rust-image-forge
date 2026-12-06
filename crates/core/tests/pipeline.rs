@@ -58,16 +58,115 @@ fn orientation_is_applied_before_strip() {
     assert_eq!(dims(&png), (Format::Png, 20, 40));
 }
 
+/// Where the stored top-left corner must appear for each EXIF orientation (stored image
+/// 40x20). 1 identity, 2 mirror H, 3 rotate 180, 4 mirror V, 5 transpose, 6 rotate 90 CW,
+/// 7 transverse, 8 rotate 270 CW.
+#[test]
+fn every_exif_orientation_puts_the_corner_in_the_right_place() {
+    #[derive(Debug, PartialEq, Clone, Copy)]
+    enum Corner {
+        TopLeft,
+        TopRight,
+        BottomLeft,
+        BottomRight,
+    }
+    use Corner::*;
+    let expected = [
+        (1, (40, 20), TopLeft),
+        (2, (40, 20), TopRight),
+        (3, (40, 20), BottomRight),
+        (4, (40, 20), BottomLeft),
+        (5, (20, 40), TopLeft),
+        (6, (20, 40), TopRight),
+        (7, (20, 40), BottomRight),
+        (8, (20, 40), BottomLeft),
+    ];
+    for (o, size, corner) in expected {
+        let src = fixtures::jpeg_marker_with_orientation(40, 20, o);
+        let img = prepare(&src, &Options::default(), &lim()).unwrap();
+        assert_eq!(img.dimensions(), size, "orientation {o}");
+        let (w, h) = size;
+        let red = |x: u32, y: u32| {
+            let p = img.get_pixel(x, y).0;
+            p[0] > 200 && p[1] < 60 && p[2] < 60
+        };
+        let found: Vec<Corner> = [
+            (TopLeft, 2, 2),
+            (TopRight, w - 3, 2),
+            (BottomLeft, 2, h - 3),
+            (BottomRight, w - 3, h - 3),
+        ]
+        .into_iter()
+        .filter(|&(_, x, y)| red(x, y))
+        .map(|(c, _, _)| c)
+        .collect();
+        assert_eq!(found, vec![corner], "orientation {o}");
+    }
+}
+
+/// Walk JPEG marker segments up to SOS and return their marker bytes.
+fn jpeg_markers(b: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i = 2;
+    while i + 4 <= b.len() && b[i] == 0xFF {
+        let m = b[i + 1];
+        out.push(m);
+        if m == 0xDA {
+            break;
+        }
+        let len = u16::from_be_bytes([b[i + 2], b[i + 3]]) as usize;
+        i += 2 + len;
+    }
+    out
+}
+
 #[test]
 fn metadata_is_stripped() {
-    let src = fixtures::jpeg_with_orientation(40, 20, 6);
-    for target in [Format::Png, Format::Jpeg, Format::WebP, Format::Tiff] {
-        let out = convert(&src, &to(target), &lim()).unwrap();
-        for needle in [&b"Exif"[..], b"GPS", b"http://ns.adobe.com/xap"] {
-            assert!(
-                !out.windows(needle.len()).any(|w| w == needle),
-                "{target:?} output contains {needle:?}"
-            );
+    let sources = [
+        ("jpeg", fixtures::jpeg_with_all_metadata()),
+        ("png", fixtures::png_with_all_metadata()),
+        (
+            "jpeg-orientation",
+            fixtures::jpeg_with_orientation(40, 20, 6),
+        ),
+    ];
+    // the sources really carry what the test looks for
+    let jpeg_src = &sources[0].1;
+    assert!(jpeg_markers(jpeg_src).contains(&0xE1) && jpeg_markers(jpeg_src).contains(&0xE2));
+    for needle in [&b"iCCP"[..], b"eXIf", b"iTXt", b"tEXt", b"GPS", b"xmpmeta"] {
+        assert!(sources[1].1.windows(needle.len()).any(|w| w == needle));
+    }
+    for (name, src) in &sources {
+        for target in [Format::Png, Format::Jpeg, Format::WebP, Format::Tiff] {
+            let out = convert(src, &to(target), &lim()).unwrap();
+            for needle in [
+                &b"Exif"[..],
+                b"GPS",
+                b"http://ns.adobe.com/xap",
+                b"xmpmeta",
+                b"iCCP",
+                b"eXIf",
+                b"tEXt",
+                b"iTXt",
+                b"zTXt",
+                b"ICC_PROFILE",
+                b"ICCP",
+                b"EXIF",
+                b"XMP ",
+            ] {
+                assert!(
+                    !out.windows(needle.len()).any(|w| w == needle),
+                    "{name} -> {target:?} output contains {:?}",
+                    String::from_utf8_lossy(needle)
+                );
+            }
+            if target == Format::Jpeg {
+                let markers = jpeg_markers(&out);
+                assert!(
+                    !markers.iter().any(|m| (0xE1..=0xEF).contains(m)),
+                    "{name}: APPn other than JFIF APP0 in {markers:x?}"
+                );
+            }
         }
     }
 }
@@ -642,7 +741,7 @@ fn svg_layer_and_pattern_bombs_are_refused() {
     layers.push_str(&"</g>".repeat(120));
     let src = svg_doc("width=\"100\" height=\"100\"", &layers);
     let opts = Options {
-        svg_width: Some(4096),
+        svg_width: Some(3000),
         ..Options::default()
     };
     let start = Instant::now();
@@ -686,4 +785,277 @@ fn svg_marker_expansion_is_bounded() {
     let r = prepare(&src, &Options::default(), &lim());
     assert_eq!(r.err(), Some(ForgeError::Corrupt("svg too complex")));
     assert!(start.elapsed() < Duration::from_secs(2));
+}
+
+// ---- fix round 1: AVIF cap ----
+
+#[test]
+fn avif_encode_is_capped_at_16_megapixels() {
+    // convert: refused from the header, before decoding (this IDAT could not decode)
+    let big = fixtures::png_with_header_dims(4001, 4001);
+    let start = Instant::now();
+    assert_eq!(
+        convert(&big, &to(Format::Avif), &lim()),
+        Err(ForgeError::Encode("image too large for avif"))
+    );
+    assert!(start.elapsed() < Duration::from_secs(1));
+    // a resize box that brings it under the cap is fine for the pre-check
+    let boxed = Options {
+        target: Format::Avif,
+        max_width: Some(100),
+        ..Options::default()
+    };
+    assert_eq!(convert(&big, &boxed, &lim()).unwrap_err().code(), "corrupt");
+    // the caller's pixel limit still applies first
+    let small = Limits {
+        max_pixels: 100,
+        ..Limits::default()
+    };
+    assert_eq!(
+        convert(
+            &fixtures::png(11, 10, [1, 2, 3, 255]),
+            &to(Format::Avif),
+            &small
+        ),
+        Err(ForgeError::TooManyPixels { pixels: 110 })
+    );
+    // encode() itself refuses
+    let img = image::RgbaImage::new(4001, 4001);
+    let start = Instant::now();
+    assert_eq!(
+        encode(&img, &to(Format::Avif)),
+        Err(ForgeError::Encode("image too large for avif"))
+    );
+    assert!(start.elapsed() < Duration::from_secs(1));
+    // small images still encode
+    let ok = convert(
+        &fixtures::png(8, 8, [1, 2, 3, 255]),
+        &to(Format::Avif),
+        &lim(),
+    )
+    .unwrap();
+    assert_eq!(&ok[4..12], b"ftypavif");
+}
+
+// ---- fix round 1: SVG CPU bounds ----
+
+fn svg_fast_err(name: &str, src: String, opts: Options, msg: &'static str) {
+    let (r, took) = on_small_stack_with(src.into_bytes(), opts);
+    assert_eq!(r.err(), Some(ForgeError::Corrupt(msg)), "{name}");
+    assert!(took < Duration::from_secs(2), "{name}: {took:?}");
+}
+
+fn svg_renders(name: &str, src: String, opts: Options) -> image::RgbaImage {
+    let (r, took) = on_small_stack_with(src.into_bytes(), opts);
+    assert!(took < Duration::from_secs(10), "{name}: {took:?}");
+    r.unwrap_or_else(|e| panic!("{name}: {e:?}"))
+}
+
+const SVG100: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\">";
+
+#[test]
+fn svg_filter_cpu_bombs_are_refused() {
+    let too = "svg too complex to render";
+    svg_fast_err(
+        "turbulence",
+        format!(
+            "{SVG100}<filter id=\"f\"><feTurbulence baseFrequency=\"0.05\" numOctaves=\"1000000000\"/></filter><rect width=\"100\" height=\"100\" filter=\"url(#f)\"/></svg>"
+        ),
+        Options::default(),
+        too,
+    );
+    svg_fast_err(
+        "morphology",
+        format!(
+            "{SVG100}<filter id=\"f\"><feMorphology operator=\"dilate\" radius=\"1000\"/></filter><rect width=\"100\" height=\"100\" fill=\"red\" filter=\"url(#f)\"/></svg>"
+        ),
+        Options::default(),
+        too,
+    );
+    svg_fast_err(
+        "morphology r4",
+        format!(
+            "{SVG100}<filter id=\"f\"><feMorphology operator=\"dilate\" radius=\"4\"/></filter><rect width=\"100\" height=\"100\" fill=\"red\" filter=\"url(#f)\"/></svg>"
+        ),
+        Options::default(),
+        too,
+    );
+    let kernel = vec!["1"; 40 * 40].join(" ");
+    svg_fast_err(
+        "convolve",
+        format!(
+            "{SVG100}<filter id=\"f\"><feConvolveMatrix order=\"40\" kernelMatrix=\"{kernel}\"/></filter><rect width=\"100\" height=\"100\" fill=\"red\" filter=\"url(#f)\"/></svg>"
+        ),
+        Options::default(),
+        too,
+    );
+}
+
+#[test]
+fn svg_normal_filters_still_render() {
+    let opts = Options {
+        svg_width: Some(256),
+        ..Options::default()
+    };
+    svg_renders(
+        "blur",
+        format!(
+            "{SVG100}<filter id=\"f\"><feGaussianBlur stdDeviation=\"2\"/></filter><rect x=\"10\" y=\"10\" width=\"80\" height=\"80\" fill=\"red\" filter=\"url(#f)\"/></svg>"
+        ),
+        opts.clone(),
+    );
+    svg_renders(
+        "turbulence 4",
+        format!(
+            "{SVG100}<filter id=\"f\"><feTurbulence baseFrequency=\"0.05\" numOctaves=\"4\"/></filter><rect width=\"100\" height=\"100\" filter=\"url(#f)\"/></svg>"
+        ),
+        opts.clone(),
+    );
+    svg_renders(
+        "morphology 1",
+        format!(
+            "{SVG100}<filter id=\"f\"><feMorphology operator=\"dilate\" radius=\"0.5\"/></filter><rect x=\"40\" y=\"40\" width=\"20\" height=\"20\" fill=\"red\" filter=\"url(#f)\"/></svg>"
+        ),
+        opts.clone(),
+    );
+    svg_renders(
+        "convolve 3",
+        format!(
+            "{SVG100}<filter id=\"f\"><feConvolveMatrix order=\"3\" kernelMatrix=\"0 1 0 1 1 1 0 1 0\"/></filter><rect x=\"40\" y=\"40\" width=\"20\" height=\"20\" fill=\"red\" filter=\"url(#f)\"/></svg>"
+        ),
+        opts,
+    );
+}
+
+#[test]
+fn svg_canvas_is_capped_at_16_megapixels() {
+    // viewBox 1x47 at the default width: 1024x48128 (49 MP) is over the SVG cap
+    let tall = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1 47\">{}</svg>",
+        "<path d=\"M0 0L1 0L0.5 47Z\" fill=\"#f00\" fill-opacity=\"0.5\"/>".repeat(200)
+    );
+    let (r, took) = on_small_stack(tall.into_bytes());
+    assert_eq!(
+        r.err(),
+        Some(ForgeError::TooManyPixels { pixels: 49_283_072 })
+    );
+    assert!(took < Duration::from_secs(2), "{took:?}");
+    // 1024 x 15625 = 16,000,000 is exactly at the cap and renders
+    let ok = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1024 15625\"><rect width=\"10\" height=\"10\"/></svg>".to_string();
+    assert_eq!(
+        svg_renders("at cap", ok, Options::default()).dimensions(),
+        (1024, 15625)
+    );
+}
+
+#[test]
+fn svg_fill_area_is_bounded() {
+    let paths = |n: usize| {
+        format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1 1\">{}</svg>",
+            "<path d=\"M0 0L1 0L0.5 1Z\" fill=\"#f00\" fill-opacity=\"0.5\"/>".repeat(n)
+        )
+    };
+    svg_fast_err(
+        "10k full-canvas paths",
+        paths(10_000),
+        Options::default(),
+        "svg too complex to render",
+    );
+    // control: an icon-like drawing with a handful of overlapping shapes
+    let img = svg_renders("icon", paths(10), Options::default());
+    assert!(img.get_pixel(512, 10).0[3] > 200);
+}
+
+#[test]
+fn svg_dash_count_is_bounded() {
+    let dashed = format!(
+        "{SVG100}{}</svg>",
+        "<path d=\"M0 0L100000 0\" stroke=\"#000\" stroke-dasharray=\"0.05\"/>".repeat(1000)
+    );
+    svg_fast_err(
+        "dash bomb",
+        dashed,
+        Options::default(),
+        "svg too complex to render",
+    );
+    let single = format!(
+        "{SVG100}<path d=\"M0 0L100000 0\" stroke=\"#000\" stroke-dasharray=\"0.05\"/></svg>"
+    );
+    svg_fast_err(
+        "one dash bomb",
+        single,
+        Options::default(),
+        "svg too complex to render",
+    );
+    // control: an ordinary dashed outline
+    let ok = format!(
+        "{SVG100}<rect x=\"10\" y=\"10\" width=\"80\" height=\"80\" fill=\"none\" stroke=\"#000\" stroke-width=\"2\" stroke-dasharray=\"4 2\"/></svg>"
+    );
+    svg_renders("dashed rect", ok, Options::default());
+}
+
+#[test]
+fn svg_css_rules_are_bounded() {
+    let css = |rules: usize, elems: usize| {
+        format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1 1\"><style>{}</style>{}</svg>",
+            "*{fill:red}".repeat(rules),
+            "<g/>".repeat(elems)
+        )
+    };
+    svg_fast_err(
+        "8000 x 8000",
+        css(8000, 8000),
+        Options::default(),
+        "svg too complex",
+    );
+    svg_fast_err(
+        "2000 x 6000",
+        css(2000, 6000),
+        Options::default(),
+        "svg too complex",
+    );
+    // control: a normal style sheet
+    let ok = format!(
+        "{SVG100}<style>.a{{fill:red}} rect{{stroke:none}}</style><rect class=\"a\" width=\"100\" height=\"100\"/></svg>"
+    );
+    let img = svg_renders("css", ok, Options::default());
+    assert_eq!(img.get_pixel(5, 5).0, [255, 0, 0, 255]);
+}
+
+// ---- fix round 1: streaming resize ----
+
+#[test]
+fn resize_keeps_colour_and_has_no_dark_halo() {
+    // left half opaque white, right half fully transparent BLACK
+    let src = image::RgbaImage::from_fn(64, 32, |x, _| {
+        if x < 32 {
+            image::Rgba([255, 255, 255, 255])
+        } else {
+            image::Rgba([0, 0, 0, 0])
+        }
+    });
+    let opts = Options {
+        max_width: Some(16),
+        ..Options::default()
+    };
+    let out = prepare_rgba(src.into_raw(), 64, 32, &opts, &lim()).unwrap();
+    assert_eq!(out.dimensions(), (16, 8));
+    for p in out.pixels() {
+        if p.0[3] > 0 {
+            // premultiplied resampling: visible pixels stay white, never grey
+            assert!(p.0[..3].iter().all(|&c| c >= 250), "{p:?}");
+        }
+    }
+    assert_eq!(out.get_pixel(2, 4).0, [255, 255, 255, 255]);
+    assert_eq!(out.get_pixel(13, 4).0[3], 0);
+    // a solid colour stays exactly that colour
+    let solid = prepare_rgba(vec![37; 300 * 200 * 4], 300, 200, &opts, &lim()).unwrap();
+    assert_eq!(solid.dimensions(), (16, 11));
+    assert!(
+        solid.pixels().all(|p| p.0 == [37, 37, 37, 37]),
+        "{:?}",
+        solid.get_pixel(0, 0)
+    );
 }

@@ -37,9 +37,8 @@ pub fn jpeg(w: u32, h: u32, quality: u8) -> Vec<u8> {
     out
 }
 
-/// JPEG with an APP1 EXIF segment carrying only the orientation tag.
-pub fn jpeg_with_orientation(w: u32, h: u32, orientation: u16) -> Vec<u8> {
-    let base = jpeg(w, h, 80);
+/// TIFF/EXIF body (no `Exif` prefix) with only the orientation tag, then `extra` bytes.
+fn exif_tiff(orientation: u16, extra: &[u8]) -> Vec<u8> {
     let mut tiff = Vec::new();
     tiff.extend_from_slice(b"II\x2A\x00\x08\x00\x00\x00"); // little endian, IFD at 8
     tiff.extend_from_slice(&1u16.to_le_bytes()); // one entry
@@ -49,14 +48,101 @@ pub fn jpeg_with_orientation(w: u32, h: u32, orientation: u16) -> Vec<u8> {
     tiff.extend_from_slice(&orientation.to_le_bytes());
     tiff.extend_from_slice(&[0, 0]); // value padding
     tiff.extend_from_slice(&0u32.to_le_bytes()); // no next IFD
-    let mut payload = b"Exif\0\0".to_vec();
-    payload.extend_from_slice(&tiff);
-    let seg_len = (payload.len() + 2) as u16;
-    let mut out = vec![0xFF, 0xD8, 0xFF, 0xE1];
-    out.extend_from_slice(&seg_len.to_be_bytes());
-    out.extend_from_slice(&payload);
-    out.extend_from_slice(&base[2..]); // drop original SOI
+    tiff.extend_from_slice(extra);
+    tiff
+}
+
+/// Insert APPn segments right after the SOI of `jpeg`.
+fn with_app_segments(jpeg: &[u8], segments: &[(u8, Vec<u8>)]) -> Vec<u8> {
+    let mut out = vec![0xFF, 0xD8];
+    for (marker, payload) in segments {
+        out.extend_from_slice(&[0xFF, *marker]);
+        out.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+        out.extend_from_slice(payload);
+    }
+    out.extend_from_slice(&jpeg[2..]); // drop original SOI
     out
+}
+
+fn exif_app1(orientation: u16, extra: &[u8]) -> (u8, Vec<u8>) {
+    let mut payload = b"Exif\0\0".to_vec();
+    payload.extend_from_slice(&exif_tiff(orientation, extra));
+    (0xE1, payload)
+}
+
+/// JPEG with an APP1 EXIF segment carrying only the orientation tag.
+pub fn jpeg_with_orientation(w: u32, h: u32, orientation: u16) -> Vec<u8> {
+    with_app_segments(&jpeg(w, h, 80), &[exif_app1(orientation, &[])])
+}
+
+/// Grey `w`x`h` JPEG with a red 8x8 block at the STORED top-left, plus EXIF orientation.
+pub fn jpeg_marker_with_orientation(w: u32, h: u32, orientation: u16) -> Vec<u8> {
+    let img = image::RgbImage::from_fn(w, h, |x, y| {
+        if x < 8 && y < 8 {
+            image::Rgb([255, 0, 0])
+        } else {
+            image::Rgb([128, 128, 128])
+        }
+    });
+    let mut out = Vec::new();
+    JpegEncoder::new_with_quality(&mut out, 95)
+        .write_image(img.as_raw(), w, h, ExtendedColorType::Rgb8)
+        .unwrap();
+    with_app_segments(&out, &[exif_app1(orientation, &[])])
+}
+
+const XMP: &str = "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description xmlns:exif=\"http://ns.adobe.com/exif/1.0/\" exif:GPSLatitude=\"48,51.5N\"/></rdf:RDF></x:xmpmeta>";
+
+/// 32x16 JPEG carrying EXIF (with GPS text), XMP (APP1) and an ICC profile (APP2).
+pub fn jpeg_with_all_metadata() -> Vec<u8> {
+    let mut xmp = b"http://ns.adobe.com/xap/1.0/\0".to_vec();
+    xmp.extend_from_slice(XMP.as_bytes());
+    let mut icc = b"ICC_PROFILE\0\x01\x01".to_vec();
+    icc.extend_from_slice(&icc_profile(P3_D50, 2.2));
+    with_app_segments(
+        &jpeg(32, 16, 85),
+        &[exif_app1(1, b"GPSLatitude 48N"), (0xE1, xmp), (0xE2, icc)],
+    )
+}
+
+/// 32x16 RGB PNG carrying iCCP, eXIf (with GPS text), iTXt XMP and tEXt.
+pub fn png_with_all_metadata() -> Vec<u8> {
+    let (w, h) = (32u32, 16u32);
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&w.to_be_bytes());
+    ihdr.extend_from_slice(&h.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    let row: Vec<u8> = std::iter::once(0)
+        .chain((0..w).flat_map(|x| [x as u8 * 8, 100, 50]))
+        .collect();
+    let mut iccp = b"P3\0\0".to_vec();
+    iccp.extend_from_slice(&zlib(&icc_profile(P3_D50, 2.2)));
+    let mut itxt = b"XML:com.adobe.xmp\0\0\0\0\0".to_vec();
+    itxt.extend_from_slice(XMP.as_bytes());
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    chunk(&mut out, b"IHDR", &ihdr);
+    chunk(&mut out, b"iCCP", &iccp);
+    chunk(&mut out, b"eXIf", &exif_tiff(1, b"GPSLatitude 48N"));
+    chunk(&mut out, b"iTXt", &itxt);
+    chunk(&mut out, b"tEXt", b"Comment\0GPS somewhere");
+    chunk(&mut out, b"IDAT", &zlib(&row.repeat(h as usize)));
+    chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+/// GIF with a 1x1 logical screen whose first image descriptor claims `w`x`h`
+/// (truncated image data).
+pub fn gif_with_big_frame(w: u16, h: u16) -> Vec<u8> {
+    let mut g = b"GIF89a".to_vec();
+    g.extend_from_slice(&[1, 0, 1, 0, 0x80, 0, 0]);
+    g.extend_from_slice(&[0, 0, 0, 255, 255, 255]);
+    g.push(0x2C);
+    g.extend_from_slice(&[0, 0, 0, 0]);
+    g.extend_from_slice(&w.to_le_bytes());
+    g.extend_from_slice(&h.to_le_bytes());
+    g.push(0);
+    g.extend_from_slice(&[2, 2, 0x4C, 0x01, 0, 0x3B]);
+    g
 }
 
 fn crc32(data: &[u8]) -> u32 {

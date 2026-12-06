@@ -624,6 +624,24 @@ fn gif_color_table(flags: u8) -> usize {
     }
 }
 
+/// Size of the first image descriptor. It can be larger than the logical screen that
+/// `probe` and `GifDecoder::dimensions()` report, and the decoder allocates a buffer of
+/// this size, so the converter checks it too. `None` when no descriptor is found.
+pub(crate) fn gif_first_frame_dims(b: &[u8]) -> Option<(u32, u32)> {
+    let mut pos = 13usize.checked_add(gif_color_table(*b.get(10)?))?;
+    loop {
+        match *b.get(pos)? {
+            0x21 => pos = skip_sub_blocks(b, pos.checked_add(2)?)?,
+            0x2C => {
+                let w = le16(b, pos.checked_add(5)?)?;
+                let h = le16(b, pos.checked_add(7)?)?;
+                return Some((u32::from(w), u32::from(h)));
+            }
+            _ => return None,
+        }
+    }
+}
+
 fn gif_animated(b: &[u8]) -> Option<bool> {
     let mut pos = 13usize.checked_add(gif_color_table(*b.get(10)?))?;
     let mut images = 0u32;
