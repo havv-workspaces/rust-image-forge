@@ -50,3 +50,13 @@ fn error_codes_are_stable() {
     assert_eq!(ForgeError::Corrupt("x".into()).code(), "corrupt");
     assert_eq!(ForgeError::Encode("x".into()).code(), "encode_failed");
 }
+
+#[test]
+fn from_name_edge_inputs() {
+    assert_eq!(Format::from_name(""), None);
+    assert_eq!(Format::from_name("JPEG"), Some(Format::Jpeg));
+    assert_eq!(Format::from_name("jPg"), Some(Format::Jpeg));
+    assert_eq!(Format::from_name("TIF"), Some(Format::Tiff));
+    assert_eq!(Format::from_name(".png"), None);
+    assert_eq!(Format::from_name("pnġ"), None);
+}

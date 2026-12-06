@@ -50,11 +50,14 @@ impl Format {
 
     /// Case-insensitive; also accepts the aliases `jpg` and `tif`.
     pub fn from_name(s: &str) -> Option<Format> {
-        let s = s.to_ascii_lowercase();
-        match s.as_str() {
-            "jpg" => Some(Self::Jpeg),
-            "tif" => Some(Self::Tiff),
-            _ => Self::ALL.into_iter().find(|f| f.name() == s),
+        if s.eq_ignore_ascii_case("jpg") {
+            Some(Self::Jpeg)
+        } else if s.eq_ignore_ascii_case("tif") {
+            Some(Self::Tiff)
+        } else {
+            Self::ALL
+                .into_iter()
+                .find(|f| f.name().eq_ignore_ascii_case(s))
         }
     }
 
