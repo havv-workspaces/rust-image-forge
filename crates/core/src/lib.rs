@@ -4,6 +4,8 @@
 
 mod error;
 mod format;
+mod probe;
 
 pub use error::ForgeError;
 pub use format::Format;
+pub use probe::{Limits, Probe, probe, sniff};
