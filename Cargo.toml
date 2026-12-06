@@ -1,0 +1,14 @@
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/wasm", "crates/stats", "crates/worker"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/havv-workspaces/image-forge"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
