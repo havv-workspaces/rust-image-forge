@@ -38,8 +38,23 @@ const MAX_EXPANDED: u64 = 400_000;
 const MAX_TREE_NODES: u64 = 200_000;
 /// SVG raster canvas cap, on top of `Limits::max_pixels`.
 pub(crate) const SVG_MAX_CANVAS_PIXELS: u64 = 16_000_000;
-const MAX_CSS_RULES: u64 = 2000;
+/// SVG source size cap (the general file limit still applies to other formats).
+pub(crate) const SVG_MAX_BYTES: usize = 2 << 20;
+const MAX_STYLE_BYTES: usize = 256 << 10;
+/// Selectors (comma-separated parts of every rule) in all style sheets.
+const MAX_CSS_SELECTORS: u64 = 2000;
+/// usvg/simplecss matches every selector against every element.
 const MAX_CSS_MATCHES: u64 = 10_000_000;
+/// Combinators (descendant, child, sibling) per selector.
+const MAX_CSS_COMBINATORS: u32 = 3;
+/// simplecss backtracks through ancestors for every descendant combinator, with no
+/// memoisation: an element at depth d costs about C(d, k) for k descendant combinators.
+/// Summed over selectors and elements this stays under about 0.4 s natively.
+const MAX_CSS_DESCENDANT_WORK: f64 = 2e8;
+/// tiny-skia evaluates every stop per pixel, and usvg's equal-offset stop clean-up is
+/// quadratic, so stops are capped per gradient and in total before usvg runs.
+const MAX_STOPS_PER_GRADIENT: usize = 256;
+const MAX_STOPS_TOTAL: u64 = 4096;
 /// Painted area (sum of clipped path bounding boxes) per canvas pixel.
 const MAX_FILL_FACTOR: f64 = 20.0;
 const MAX_FILL_AREA: f64 = 1e9;
@@ -53,12 +68,17 @@ const OPS_TURBULENCE_PER_OCTAVE: f64 = 60.0;
 const OPS_CONVOLVE_PER_TAP: f64 = 2.0;
 const OPS_MORPHOLOGY_PER_TAP: f64 = 4.0;
 const OPS_OTHER_PRIMITIVE: f64 = 8.0;
+/// feMerge composites each node over the whole layer (~12 ms per node per megapixel).
+const OPS_MERGE_PER_INPUT: f64 = 12.0;
 
 pub(crate) fn rasterize(
     bytes: &[u8],
     opts: &Options,
     limits: &Limits,
 ) -> Result<RgbaImage, ForgeError> {
+    if bytes.len() > SVG_MAX_BYTES {
+        return Err(corrupt("svg too large"));
+    }
     let b = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
     let text = std::str::from_utf8(b).map_err(|_| corrupt("svg is not utf-8"))?;
     if text.contains("<!ENTITY") {
@@ -225,6 +245,181 @@ struct Frame {
     depth: u32,
 }
 
+/// Selector statistics gathered from the style sheets.
+#[derive(Default)]
+struct CssStats {
+    selectors: u64,
+    max_combinators: u32,
+    /// Selectors by number of descendant combinators (0..=3; more is refused anyway).
+    by_descendants: [u64; 4],
+}
+
+/// Lexical CSS scan (conservative, linear): every `{` closes a selector list, which is
+/// split on top-level commas; each selector's compounds and combinators are counted.
+/// Comments and quoted strings are skipped, and nothing inside `[...]` or `(...)`
+/// counts as a combinator.
+fn css_scan(b: &[u8], st: &mut CssStats) {
+    let mut i = 0usize;
+    let mut start = 0usize;
+    while let Some(&c) = b.get(i) {
+        match c {
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                i = skip_to(b, i + 2, b"*/").unwrap_or(b.len());
+                continue;
+            }
+            b'"' | b'\'' => {
+                i = skip_quoted(b, i);
+                continue;
+            }
+            b'{' => {
+                css_selector_list(b.get(start..i).unwrap_or_default(), st);
+                start = i + 1;
+            }
+            b'}' | b';' => start = i + 1,
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+/// Index just past the string starting with the quote at `i` (backslash escapes honoured).
+fn skip_quoted(b: &[u8], i: usize) -> usize {
+    let q = b.get(i).copied().unwrap_or(b'"');
+    let mut j = i + 1;
+    while let Some(&c) = b.get(j) {
+        if c == b'\\' {
+            j += 2;
+            continue;
+        }
+        j += 1;
+        if c == q {
+            break;
+        }
+    }
+    j.min(b.len())
+}
+
+fn css_selector_list(sel: &[u8], st: &mut CssStats) {
+    #[derive(PartialEq)]
+    enum Pending {
+        None,
+        Space,
+        Explicit,
+    }
+    let mut compounds = 0u32;
+    let mut combinators = 0u32;
+    let mut descendants = 0u32;
+    let mut in_compound = false;
+    let mut pending = Pending::None;
+    let mut nest = 0u32;
+    let finish = |compounds: u32, combinators: u32, descendants: u32, st: &mut CssStats| {
+        if compounds == 0 {
+            return;
+        }
+        st.selectors = st.selectors.saturating_add(1);
+        st.max_combinators = st.max_combinators.max(combinators);
+        let k = (descendants as usize).min(3);
+        if let Some(n) = st.by_descendants.get_mut(k) {
+            *n = n.saturating_add(1);
+        }
+    };
+    let mut i = 0usize;
+    while let Some(&c) = sel.get(i) {
+        if c == b'/' && sel.get(i + 1) == Some(&b'*') {
+            i = skip_to(sel, i + 2, b"*/").unwrap_or(sel.len());
+            continue;
+        }
+        if nest > 0 {
+            match c {
+                b'[' | b'(' => nest += 1,
+                b']' | b')' => nest -= 1,
+                b'"' | b'\'' => {
+                    i = skip_quoted(sel, i);
+                    continue;
+                }
+                _ => {}
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            b',' => {
+                finish(compounds, combinators, descendants, st);
+                (compounds, combinators, descendants) = (0, 0, 0);
+                in_compound = false;
+                pending = Pending::None;
+            }
+            c if c.is_ascii_whitespace() => {
+                if in_compound {
+                    in_compound = false;
+                    if pending == Pending::None {
+                        pending = Pending::Space;
+                    }
+                }
+            }
+            b'>' | b'+' | b'~' => {
+                in_compound = false;
+                pending = Pending::Explicit;
+            }
+            _ => {
+                if !in_compound {
+                    if compounds > 0 {
+                        combinators = combinators.saturating_add(1);
+                        if pending != Pending::Explicit {
+                            descendants = descendants.saturating_add(1);
+                        }
+                    }
+                    compounds = compounds.saturating_add(1);
+                    in_compound = true;
+                    pending = Pending::None;
+                }
+                if matches!(c, b'[' | b'(') {
+                    nest += 1;
+                } else if matches!(c, b'"' | b'\'') {
+                    i = skip_quoted(sel, i);
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    finish(compounds, combinators, descendants, st);
+}
+
+/// Refuse style sheets whose selector matching in usvg/simplecss would be expensive.
+fn check_css(css: &CssStats, elements: u64, depth_hist: &[u64]) -> Result<(), ForgeError> {
+    let too = || corrupt("svg stylesheet too complex");
+    if css.selectors > MAX_CSS_SELECTORS
+        || css.selectors.saturating_mul(elements) > MAX_CSS_MATCHES
+        || css.max_combinators > MAX_CSS_COMBINATORS
+    {
+        return Err(too());
+    }
+    // sum over elements of C(depth, k), per k
+    let choose = |d: f64, k: usize| match k {
+        0 => 1.0,
+        1 => d,
+        2 => d * (d - 1.0) / 2.0,
+        _ => d * (d - 1.0) * (d - 2.0) / 6.0,
+    };
+    let mut work = 0.0f64;
+    for (k, &count) in css.by_descendants.iter().enumerate() {
+        if count == 0 {
+            continue;
+        }
+        let per_selector: f64 = depth_hist
+            .iter()
+            .enumerate()
+            .map(|(d, &n)| n as f64 * choose(d as f64, k).max(1.0))
+            .sum();
+        work += count as f64 * per_selector;
+    }
+    if work > MAX_CSS_DESCENDANT_WORK {
+        return Err(too());
+    }
+    Ok(())
+}
+
 /// Reference analysis on the parsed XML: `use` count, cycles, expanded depth and size.
 /// Iterative (explicit stack), so hostile input cannot overflow the call stack here.
 fn check_references(doc: &roxmltree::Document) -> Result<(), ForgeError> {
@@ -232,16 +427,38 @@ fn check_references(doc: &roxmltree::Document) -> Result<(), ForgeError> {
     let mut index = vec![usize::MAX; nodes.len()];
     let mut ids: HashMap<&str, usize> = HashMap::new();
     let mut uses = 0usize;
-    let mut css_rules = 0u64;
+    let mut css = CssStats::default();
+    let mut style_bytes = 0usize;
     let mut css_targets: Vec<&str> = Vec::new();
     let mut elements = 0u64;
     let mut vertices = 0u64;
+    let mut stops = 0u64;
+    // element depth (document order visits parents first)
+    let mut depth_of = vec![0u32; nodes.len()];
+    let mut depth_hist: Vec<u64> = Vec::new();
     for (i, n) in nodes.iter().enumerate() {
         if let Some(slot) = index.get_mut(n.id().get_usize()) {
             *slot = i;
         }
         if !n.is_element() {
             continue;
+        }
+        let parent_depth = n
+            .parent()
+            .and_then(|p| index.get(p.id().get_usize()))
+            .and_then(|&pi| depth_of.get(pi))
+            .copied()
+            .unwrap_or(0);
+        let d = parent_depth.saturating_add(1);
+        if let Some(slot) = depth_of.get_mut(i) {
+            *slot = d;
+        }
+        let du = d as usize;
+        if depth_hist.len() <= du {
+            depth_hist.resize(du.saturating_add(1), 0);
+        }
+        if let Some(h) = depth_hist.get_mut(du) {
+            *h = h.saturating_add(1);
         }
         elements = elements.saturating_add(1);
         vertices = vertices.saturating_add(vertex_bound(*n));
@@ -252,10 +469,22 @@ fn check_references(doc: &roxmltree::Document) -> Result<(), ForgeError> {
             "use" => uses = uses.saturating_add(1),
             "style" => {
                 for t in n.children().filter_map(|c| c.text()) {
+                    style_bytes = style_bytes.saturating_add(t.len());
+                    if style_bytes > MAX_STYLE_BYTES {
+                        return Err(corrupt("svg stylesheet too complex"));
+                    }
                     css_targets.extend(url_ids(t));
-                    // every rule has a `{`; an upper bound is enough here
-                    let rules = t.bytes().filter(|&c| c == b'{').count();
-                    css_rules = css_rules.saturating_add(u64::try_from(rules).unwrap_or(u64::MAX));
+                    css_scan(t.as_bytes(), &mut css);
+                }
+            }
+            "stop" => stops = stops.saturating_add(1),
+            "linearGradient" | "radialGradient" => {
+                let own = n
+                    .children()
+                    .filter(|c| c.is_element() && c.tag_name().name() == "stop")
+                    .count();
+                if own > MAX_STOPS_PER_GRADIENT {
+                    return Err(corrupt("svg gradient too complex"));
                 }
             }
             _ => {}
@@ -264,10 +493,10 @@ fn check_references(doc: &roxmltree::Document) -> Result<(), ForgeError> {
     if uses > MAX_USE {
         return Err(corrupt("svg has too many use elements"));
     }
-    // usvg matches every CSS rule against every element.
-    if css_rules > MAX_CSS_RULES || css_rules.saturating_mul(elements) > MAX_CSS_MATCHES {
-        return Err(corrupt("svg too complex"));
+    if stops > MAX_STOPS_TOTAL {
+        return Err(corrupt("svg gradient too complex"));
     }
+    check_css(&css, elements, &depth_hist)?;
     let edges_of = |i: usize| -> Vec<(usize, u64)> {
         let Some(n) = nodes.get(i) else {
             return Vec::new();
@@ -496,6 +725,12 @@ impl Budget {
                         .max(1.0);
                     px * wx * wy * OPS_MORPHOLOGY_PER_TAP
                 }
+                // compositing per input over the whole layer
+                K::Merge(m) => px * (m.inputs().len() as f64).max(1.0) * OPS_MERGE_PER_INPUT,
+                K::Composite(_) | K::Blend(_) | K::DisplacementMap(_) => {
+                    px * 2.0 * OPS_OTHER_PRIMITIVE
+                }
+                K::DiffuseLighting(_) | K::SpecularLighting(_) => px * 4.0 * OPS_OTHER_PRIMITIVE,
                 K::ConvolveMatrix(c) => {
                     let taps = f64::from(c.matrix().columns()) * f64::from(c.matrix().rows());
                     px * taps.max(1.0) * OPS_CONVOLVE_PER_TAP

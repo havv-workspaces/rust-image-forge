@@ -374,6 +374,11 @@ fn check_avif_size(w: u32, h: u32, cap: u64) -> Result<(), ForgeError> {
 }
 
 /// Decode, orient, colour-manage and resize untrusted bytes into RGBA8 sRGB pixels.
+///
+/// SVG input is limited to 2 MiB of source (`Corrupt("svg too large")`) and is refused
+/// when it is statically too expensive to parse or render (style sheets, gradients,
+/// filters, painted area, dashes, references). These bounds are estimates: callers
+/// running in a browser should still interrupt very long conversions with a watchdog.
 pub fn prepare(bytes: &[u8], opts: &Options, limits: &Limits) -> Result<RgbaImage, ForgeError> {
     let p = probe(bytes, limits)?;
     let decoded = match p.format {

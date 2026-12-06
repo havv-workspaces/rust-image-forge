@@ -664,14 +664,20 @@ fn svg_namespaced_size_attrs_trip_canvas_check() {
 
 #[test]
 fn svg_use_bomb_cycle_chain_fast_on_small_stack() {
-    const K: usize = 90_000;
-    let mut bomb = String::from(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20\" height=\"10\"><g id=\"big\">",
-    );
-    bomb.push_str(&"<x/>".repeat(K));
-    bomb.push_str("</g>");
-    bomb.push_str(&"<use href=\"#big\" x=\"0\"/>".repeat(K));
-    bomb.push_str("</svg>");
+    let use_bomb = |k: usize| {
+        let mut bomb = String::from(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20\" height=\"10\"><g id=\"big\">",
+        );
+        bomb.push_str(&"<x/>".repeat(k));
+        bomb.push_str("</g>");
+        bomb.push_str(&"<use href=\"#big\" x=\"0\"/>".repeat(k));
+        bomb.push_str("</svg>");
+        bomb
+    };
+    // the original 90k-use bomb (2.5 MB) is now refused by the 2 MiB SVG cap first
+    let (r, _) = on_small_stack(use_bomb(90_000).into_bytes());
+    assert_eq!(r.err(), Some(ForgeError::Corrupt("svg too large")));
+    let bomb = use_bomb(50_000);
     let cycle = br##"<svg xmlns="http://www.w3.org/2000/svg" width="5" height="6"><g id="a"><use href="#b"/></g><g id="b"><use href="#a"/></g></svg>"##.to_vec();
     let mut chain =
         String::from("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"7\" height=\"8\">");
@@ -1008,13 +1014,13 @@ fn svg_css_rules_are_bounded() {
         "8000 x 8000",
         css(8000, 8000),
         Options::default(),
-        "svg too complex",
+        "svg stylesheet too complex",
     );
     svg_fast_err(
         "2000 x 6000",
         css(2000, 6000),
         Options::default(),
-        "svg too complex",
+        "svg stylesheet too complex",
     );
     // control: a normal style sheet
     let ok = format!(
@@ -1058,4 +1064,145 @@ fn resize_keeps_colour_and_has_no_dark_halo() {
         "{:?}",
         solid.get_pixel(0, 0)
     );
+}
+
+// ---- fix round 2: feMerge, CSS selectors, gradient stops, SVG size ----
+
+const SVG_H: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" viewBox=\"0 0 100 100\">";
+
+fn filtered(prims: &str) -> String {
+    format!(
+        "{SVG_H}<filter id=\"f\" x=\"0\" y=\"0\" width=\"1\" height=\"1\">{prims}</filter><rect width=\"100\" height=\"100\" fill=\"red\" filter=\"url(#f)\"/></svg>"
+    )
+}
+
+#[test]
+fn svg_merge_nodes_are_charged_per_input() {
+    for n in [1000usize, 100_000] {
+        let m = "<feMergeNode/>".repeat(n);
+        svg_fast_err(
+            "merge",
+            filtered(&format!("<feMerge>{m}</feMerge>")),
+            Options::default(),
+            "svg too complex to render",
+        );
+    }
+    let img = svg_renders(
+        "merge 3",
+        filtered(
+            "<feFlood flood-color=\"blue\" result=\"b\"/><feMerge><feMergeNode in=\"b\"/><feMergeNode in=\"SourceGraphic\"/><feMergeNode in=\"SourceGraphic\"/></feMerge>",
+        ),
+        Options::default(),
+    );
+    assert_eq!(img.get_pixel(500, 500).0, [255, 0, 0, 255]);
+}
+
+fn css_exp(stars: usize, depth: usize) -> String {
+    let mut s = String::from(SVG_H);
+    s.push_str(&format!(
+        "<style>nope {}{{fill:red}}</style>",
+        "* ".repeat(stars)
+    ));
+    s.push_str(&"<g>".repeat(depth));
+    s.push_str("<rect width=\"1\" height=\"1\"/>");
+    s.push_str(&"</g>".repeat(depth));
+    s.push_str("</svg>");
+    s
+}
+
+#[test]
+fn svg_css_selectors_are_bounded() {
+    let too = "svg stylesheet too complex";
+    svg_fast_err("descendant x4", css_exp(4, 120), Options::default(), too);
+    svg_fast_err("descendant x5", css_exp(5, 120), Options::default(), too);
+    // 3 combinators is allowed per selector, but many of them cost depth^3 each
+    let many = format!(
+        "{SVG_H}<style>{}</style>{}<rect width=\"1\" height=\"1\"/>{}</svg>",
+        "nope * * *{fill:red}".repeat(500),
+        "<g>".repeat(120),
+        "</g>".repeat(120)
+    );
+    svg_fast_err("descendant cost", many, Options::default(), too);
+    let list = format!(
+        "{SVG_H}<style>{}rect{{fill:red}}</style>{}</svg>",
+        "rect,".repeat(50_000),
+        "<rect width=\"1\" height=\"1\"/>".repeat(5000)
+    );
+    svg_fast_err("selector list", list, Options::default(), too);
+    let big = format!("{SVG_H}<style>/*{}*/</style></svg>", "x".repeat(300 << 10));
+    svg_fast_err("style text", big, Options::default(), too);
+    // control: an ordinary style sheet
+    let mut rules = String::new();
+    for i in 0..12 {
+        rules.push_str(&format!(".c{i}{{stroke:none}} "));
+    }
+    let ok = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><style>{rules} svg .a > .b{{fill:#00f}} g rect{{fill:#f00}} .x, .y {{opacity:1}} rect:first-child{{stroke:none}}</style><g><rect width=\"50\" height=\"100\"/></g><g class=\"a\"><rect class=\"b\" x=\"50\" width=\"50\" height=\"100\"/></g></svg>"
+    );
+    let img = svg_renders("css control", ok, Options::default());
+    assert_eq!(img.get_pixel(100, 500).0, [255, 0, 0, 255]);
+    assert_eq!(img.get_pixel(900, 500).0, [0, 0, 255, 255]);
+}
+
+#[test]
+fn svg_gradient_stops_are_bounded() {
+    let too = "svg gradient too complex";
+    let distinct = |n: usize, rects: usize| {
+        let mut st = String::new();
+        for i in 0..n {
+            st.push_str(&format!(
+                "<stop offset=\"{}\" stop-color=\"{}\"/>",
+                i as f64 / n as f64,
+                if i % 2 == 0 { "red" } else { "blue" }
+            ));
+        }
+        format!(
+            "{SVG_H}<linearGradient id=\"g\">{st}</linearGradient>{}</svg>",
+            "<rect width=\"100\" height=\"100\" fill=\"url(#g)\"/>".repeat(rects)
+        )
+    };
+    svg_fast_err(
+        "10k stops x 19 rects",
+        distinct(10_000, 19),
+        Options::default(),
+        too,
+    );
+    svg_fast_err("300 stops", distinct(300, 1), Options::default(), too);
+    let eq = format!(
+        "{SVG_H}<linearGradient id=\"g\">{}</linearGradient><rect width=\"100\" height=\"100\" fill=\"url(#g)\"/></svg>",
+        "<stop/>".repeat(190_000)
+    );
+    svg_fast_err("190k equal stops", eq, Options::default(), too);
+    // many gradients, each small, but too many stops in total
+    let mut total = String::from(SVG_H);
+    for g in 0..20 {
+        total.push_str(&format!(
+            "<radialGradient id=\"g{g}\">{}</radialGradient>",
+            "<stop offset=\"0\"/><stop offset=\"1\"/>".repeat(120)
+        ));
+    }
+    total.push_str("</svg>");
+    svg_fast_err("total stops", total, Options::default(), too);
+    // control: an 8-stop gradient
+    let ok = distinct(8, 1);
+    let img = svg_renders("8 stops", ok, Options::default());
+    assert_eq!(img.get_pixel(0, 500).0[3], 255);
+}
+
+#[test]
+fn svg_source_size_is_capped_at_2_mib() {
+    let big = format!(
+        "{SVG_H}<!--{}--><rect width=\"1\" height=\"1\"/></svg>",
+        "x".repeat(2 << 20)
+    );
+    let start = Instant::now();
+    let r = prepare(big.as_bytes(), &Options::default(), &lim());
+    assert_eq!(r.err(), Some(ForgeError::Corrupt("svg too large")));
+    assert!(start.elapsed() < Duration::from_secs(1));
+    // just under the cap is fine
+    let ok = format!(
+        "{SVG_H}<!--{}--><rect width=\"1\" height=\"1\"/></svg>",
+        "x".repeat((2 << 20) - 400)
+    );
+    assert!(prepare(ok.as_bytes(), &Options::default(), &lim()).is_ok());
 }
