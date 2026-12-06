@@ -214,7 +214,7 @@ pub fn avif_without_ispe() -> Vec<u8> {
     out
 }
 
-fn ico_dir(entries: &[(u8, u8, &[u8])]) -> Vec<u8> {
+fn ico_dir(entries: &[(u8, u8, Vec<u8>)]) -> Vec<u8> {
     let mut out = vec![0, 0, 1, 0];
     out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
     let mut offset = 6 + 16 * entries.len();
@@ -230,14 +230,55 @@ fn ico_dir(entries: &[(u8, u8, &[u8])]) -> Vec<u8> {
     out
 }
 
-/// ICO whose single entry is an embedded PNG (directory dims given, 0 means 256).
-pub fn ico_with_png(dir_w: u8, dir_h: u8, png: &[u8]) -> Vec<u8> {
-    ico_dir(&[(dir_w, dir_h, png)])
+/// BITMAPINFOHEADER (40 bytes) with the given raw `biWidth` / `biHeight` (ICO doubles the
+/// height for the AND mask; pass the doubled value).
+pub fn bmp_info_header(bi_w: i32, bi_h: i32) -> Vec<u8> {
+    let mut h = 40u32.to_le_bytes().to_vec();
+    h.extend_from_slice(&bi_w.to_le_bytes());
+    h.extend_from_slice(&bi_h.to_le_bytes());
+    h.extend_from_slice(&[1, 0, 32, 0]); // planes, bpp
+    h.extend_from_slice(&[0u8; 24]);
+    h
 }
 
-/// ICO with BMP-style (non-PNG) entries; payload is opaque filler.
+/// ICO whose single entry is an embedded PNG (directory dims given, 0 means 256).
+pub fn ico_with_png(dir_w: u8, dir_h: u8, png: &[u8]) -> Vec<u8> {
+    ico_dir(&[(dir_w, dir_h, png.to_vec())])
+}
+
+/// ICO with honest BMP-style entries (header matches the directory; 0 means 256).
 pub fn ico_bmp_style(sizes: &[(u8, u8)]) -> Vec<u8> {
-    let filler = [0u8; 40];
-    let entries: Vec<(u8, u8, &[u8])> = sizes.iter().map(|&(w, h)| (w, h, &filler[..])).collect();
+    let entries: Vec<_> = sizes
+        .iter()
+        .map(|&(w, h)| {
+            let (pw, ph) = (
+                if w == 0 { 256 } else { i32::from(w) },
+                if h == 0 { 256 } else { i32::from(h) },
+            );
+            (w, h, bmp_info_header(pw, ph * 2))
+        })
+        .collect();
     ico_dir(&entries)
+}
+
+/// ICO with BMP-style entries given as (dir_w, dir_h, bi_width, bi_height_doubled).
+pub fn ico_bmp_raw(entries: &[(u8, u8, i32, i32)]) -> Vec<u8> {
+    let e: Vec<_> = entries
+        .iter()
+        .map(|&(w, h, bw, bh)| (w, h, bmp_info_header(bw, bh)))
+        .collect();
+    ico_dir(&e)
+}
+
+/// ICO with `n` directory entries all pointing at one tiny BMP header.
+pub fn ico_with_entries(n: usize) -> Vec<u8> {
+    let entries: Vec<_> = (0..n)
+        .map(|_| (16u8, 16u8, bmp_info_header(16, 32)))
+        .collect();
+    ico_dir(&entries)
+}
+
+/// ICO with a single entry whose data is `data` (for truncation tests).
+pub fn ico_with_raw_entry(w: u8, h: u8, data: &[u8]) -> Vec<u8> {
+    ico_dir(&[(w, h, data.to_vec())])
 }

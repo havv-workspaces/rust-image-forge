@@ -38,6 +38,7 @@ const SVG_SNIFF_WINDOW: usize = 1024;
 const DECODER_MAX_ALLOC: u64 = 16 << 20;
 const SVG_MAX_ROOT_TAG: usize = 64 * 1024;
 const ICO_MAX_ENTRIES: usize = 256;
+const ICO_MAX_SIDE: u32 = 65_535;
 const BMFF_MAX_DEPTH: u8 = 6;
 const BMFF_MAX_BOXES: u32 = 4096;
 const AVIF_MAX_COMPAT_BRANDS: usize = 32;
@@ -132,6 +133,9 @@ fn corrupt(msg: &'static str) -> ForgeError {
 ///   with the `TRUEVISION-XFILE` footer are detected).
 /// - The header read has a 16 MiB cumulative allocation budget, so a PNG with very large
 ///   metadata chunks (for example a huge `iCCP`) can yield `Corrupt("png exceeds decoder limits")`.
+/// - For SVG the probe reports the document's intrinsic size (usvg size rules; em/ex fixed
+///   at 16/8 px). The converter rasterises at a caller-chosen width and MUST re-check the
+///   resulting canvas against `Limits::max_pixels` itself.
 /// - SVG size comes from the root `<svg>` tag only; the body is never parsed here, so the
 ///   converter must bound `<use>` count and referenced-subtree size itself.
 pub fn probe(bytes: &[u8], limits: &Limits) -> Result<Probe, ForgeError> {
@@ -266,11 +270,25 @@ fn skip_doctype(b: &[u8], mut i: usize) -> Result<usize, ForgeError> {
     Err(corrupt("svg parse failed"))
 }
 
-/// Convert an SVG length attribute to pixels; `None` for percentages or unusable values.
-/// em/ex are approximated as 16/8 px (no font is consulted).
-fn svg_length_px(s: &str) -> Option<f64> {
+/// One resolved SVG width/height attribute.
+enum SvgDim {
+    Missing,
+    Px(f64),
+    Percent(f64),
+}
+
+/// Parse an SVG length like usvg 0.45 `resolve_svg_size`: unparsable means "missing";
+/// zero/negative or non-finite values are an error. em/ex are approximated as 16/8 px
+/// (the CSS `font-size` is NOT consulted, so a document that sets a huge font-size can
+/// rasterise larger than reported here; the converter must re-check its canvas).
+fn svg_dim(s: Option<&str>) -> Result<SvgDim, ForgeError> {
     use svgtypes::LengthUnit as U;
-    let l: svgtypes::Length = s.parse().ok()?;
+    let Some(l) = s.and_then(|s| s.parse::<svgtypes::Length>().ok()) else {
+        return Ok(SvgDim::Missing);
+    };
+    if !(l.number.is_finite() && l.number > 0.0) {
+        return Err(corrupt("svg has no size"));
+    }
     let k = match l.unit {
         U::None | U::Px => 1.0,
         U::Pt => 4.0 / 3.0,
@@ -280,10 +298,18 @@ fn svg_length_px(s: &str) -> Option<f64> {
         U::In => 96.0,
         U::Em => 16.0,
         U::Ex => 8.0,
-        U::Percent => return None,
+        U::Percent => return Ok(SvgDim::Percent(l.number / 100.0)),
     };
-    let px = l.number * k;
-    (px.is_finite() && px > 0.0).then_some(px)
+    Ok(SvgDim::Px(l.number * k))
+}
+
+fn svg_resolve(d: SvgDim, view_box_side: Option<f64>) -> Result<f64, ForgeError> {
+    match (d, view_box_side) {
+        (SvgDim::Px(v), _) => Ok(v),
+        (SvgDim::Percent(p), Some(side)) => Ok(side * p),
+        (SvgDim::Missing, Some(side)) => Ok(side),
+        _ => Err(corrupt("svg has no size")),
+    }
 }
 
 fn svg_to_u32(v: f64) -> Result<u32, ForgeError> {
@@ -360,19 +386,12 @@ fn svg_dims(bytes: &[u8]) -> Result<(u32, u32), ForgeError> {
     )
     .map_err(|_| corrupt("svg parse failed"))?;
     let el = doc.root_element();
-    let w = el.attribute("width").and_then(svg_length_px);
-    let h = el.attribute("height").and_then(svg_length_px);
     let vb = el
         .attribute("viewBox")
         .and_then(|v| v.parse::<svgtypes::ViewBox>().ok())
         .filter(|v| v.w.is_finite() && v.h.is_finite() && v.w > 0.0 && v.h > 0.0);
-    let (w, h) = match (w, h, vb) {
-        (Some(w), Some(h), _) => (w, h),
-        (Some(w), None, Some(v)) => (w, w * v.h / v.w),
-        (None, Some(h), Some(v)) => (h * v.w / v.h, h),
-        (None, None, Some(v)) => (v.w, v.h),
-        _ => return Err(corrupt("svg has no size")),
-    };
+    let w = svg_resolve(svg_dim(el.attribute("width"))?, vb.map(|v| v.w))?;
+    let h = svg_resolve(svg_dim(el.attribute("height"))?, vb.map(|v| v.h))?;
     Ok((svg_to_u32(w)?, svg_to_u32(h)?))
 }
 
@@ -382,16 +401,47 @@ fn le16(b: &[u8], o: usize) -> Option<u16> {
     ))
 }
 
-/// ICO size from the directory (largest entry). PNG entries are read from their IHDR; the
-/// `image` ICO decoder is never used here because it builds the inner PNG decoder with no
-/// allocation limits.
+/// Effective size of a BMP-style ICO entry: the larger of the directory size (0 means 256)
+/// and the entry's own BITMAPINFOHEADER size, because decoders trust the inner header.
+fn ico_bmp_entry_dims(entry: &[u8], data: &[u8]) -> Result<(u32, u32), ForgeError> {
+    let bad = || corrupt("ico entry invalid");
+    let dir = |v: Option<&u8>| match v {
+        Some(0) => 256,
+        Some(&n) => u32::from(n),
+        None => 0,
+    };
+    let (hw, hh) = match le32(data, 0).ok_or_else(bad)? {
+        12 => (
+            u32::from(le16(data, 4).ok_or_else(bad)?),
+            u32::from(le16(data, 6).ok_or_else(bad)?), // core header: not doubled
+        ),
+        n if n >= 40 => {
+            let w = le32(data, 4).ok_or_else(bad)? as i32;
+            let h = le32(data, 8).ok_or_else(bad)? as i32;
+            (w.unsigned_abs(), h.unsigned_abs() / 2) // ICO stores XOR + AND mask height
+        }
+        _ => return Err(bad()),
+    };
+    if hw == 0 || hh == 0 || hw > ICO_MAX_SIDE || hh > ICO_MAX_SIDE {
+        return Err(bad());
+    }
+    Ok((dir(entry.first()).max(hw), dir(entry.get(1)).max(hh)))
+}
+
+/// ICO size from the directory (largest entry by effective area, so the pixel limit also
+/// covers any entry hidden behind a small one). PNG entries are read from their IHDR and
+/// BMP entries from their own header; the `image` ICO decoder is never used here because
+/// it builds the inner PNG decoder with no allocation limits.
 fn ico_dims(b: &[u8]) -> Result<(u32, u32), ForgeError> {
     let count = usize::from(le16(b, 4).ok_or_else(|| corrupt("ico directory truncated"))?);
     if count == 0 {
         return Err(corrupt("ico has no images"));
     }
+    if count > ICO_MAX_ENTRIES {
+        return Err(corrupt("ico has too many entries"));
+    }
     let mut best: Option<(u32, u32)> = None;
-    for i in 0..count.min(ICO_MAX_ENTRIES) {
+    for i in 0..count {
         let entry = i
             .checked_mul(16)
             .and_then(|o| o.checked_add(6))
@@ -404,12 +454,7 @@ fn ico_dims(b: &[u8]) -> Result<(u32, u32), ForgeError> {
         let dims = if data.starts_with(b"\x89PNG\r\n\x1a\n") {
             png_ihdr_dims(data).ok_or_else(|| corrupt("ico png invalid"))?
         } else {
-            let dim = |v: Option<&u8>| match v {
-                Some(0) => 256,
-                Some(&n) => u32::from(n),
-                None => 0,
-            };
-            (dim(entry.first()), dim(entry.get(1)))
+            ico_bmp_entry_dims(entry, data)?
         };
         let area = |d: (u32, u32)| u64::from(d.0) * u64::from(d.1);
         if best.is_none_or(|b| area(dims) > area(b)) {

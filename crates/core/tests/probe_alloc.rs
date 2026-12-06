@@ -90,4 +90,17 @@ fn iccp_bombs_stay_within_budget() {
             animated: false
         })
     );
+
+    // ICO directory/header tricks must not allocate anything noticeable.
+    let cases = [
+        fixtures::ico_bmp_raw(&[(0, 0, 12_000, 24_000)]),
+        fixtures::ico_bmp_raw(&[(16, 16, 8000, 16_000)]),
+        fixtures::ico_bmp_raw(&[(16, 16, 16, 32), (16, 16, 8000, 16_000)]),
+        fixtures::ico_with_entries(300),
+    ];
+    for (i, ico) in cases.iter().enumerate() {
+        let (r, peak) = measure(ico);
+        assert!(peak < (4 << 20), "case {i}: peak {peak}");
+        assert!(r.is_err(), "case {i}: {r:?}");
+    }
 }

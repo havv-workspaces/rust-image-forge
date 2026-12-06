@@ -389,3 +389,61 @@ fn ico_png_pixel_bomb_is_refused() {
         })
     );
 }
+
+#[test]
+fn ico_bmp_inner_header_bigger_than_directory_is_caught() {
+    let r = probe(&fixtures::ico_bmp_raw(&[(0, 0, 12_000, 24_000)]), &lim());
+    assert_eq!(
+        r,
+        Err(ForgeError::TooManyPixels {
+            pixels: 144_000_000
+        })
+    );
+    let r = probe(&fixtures::ico_bmp_raw(&[(16, 16, 8000, 16_000)]), &lim());
+    assert_eq!(r, Err(ForgeError::TooManyPixels { pixels: 64_000_000 }));
+}
+
+#[test]
+fn ico_with_300_entries_is_corrupt() {
+    assert_eq!(
+        probe(&fixtures::ico_with_entries(300), &lim()),
+        Err(ForgeError::Corrupt("ico has too many entries".into()))
+    );
+    assert!(probe(&fixtures::ico_with_entries(256), &lim()).is_ok());
+}
+
+#[test]
+fn ico_hidden_big_entry_is_caught() {
+    let r = probe(
+        &fixtures::ico_bmp_raw(&[(16, 16, 16, 32), (16, 16, 8000, 16_000)]),
+        &lim(),
+    );
+    assert_eq!(r, Err(ForgeError::TooManyPixels { pixels: 64_000_000 }));
+}
+
+#[test]
+fn ico_valid_small_bmp_entries_still_ok() {
+    let p = probe(&fixtures::ico_bmp_style(&[(16, 16), (32, 32)]), &lim()).unwrap();
+    assert_eq!((p.format, p.width, p.height), (Format::Ico, 32, 32));
+    let p = probe(&fixtures::ico_bmp_raw(&[(0, 0, 256, 512)]), &lim()).unwrap();
+    assert_eq!((p.width, p.height), (256, 256));
+}
+
+#[test]
+fn ico_bmp_header_truncated_is_corrupt() {
+    let full = fixtures::bmp_info_header(16, 32);
+    for cut in [0usize, 4, 11] {
+        let r = probe(&fixtures::ico_with_raw_entry(16, 16, &full[..cut]), &lim());
+        assert!(matches!(r, Err(ForgeError::Corrupt(_))), "cut {cut}: {r:?}");
+    }
+    for (bw, bh) in [
+        (0, 32),
+        (16, 0),
+        (70_000, 32),
+        (16, 200_000),
+        (i32::MIN, 32),
+    ] {
+        let r = probe(&fixtures::ico_bmp_raw(&[(16, 16, bw, bh)]), &lim());
+        assert!(matches!(r, Err(ForgeError::Corrupt(_))), "{bw}x{bh}: {r:?}");
+    }
+}

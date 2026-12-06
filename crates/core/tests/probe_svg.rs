@@ -152,3 +152,61 @@ fn svg_non_utf8_is_corrupt() {
     let r = probe(b"<svg width=\"1\" height=\"1\" a=\"\xFF\"/>", &lim());
     assert_eq!(r, Err(ForgeError::Corrupt("svg is not utf-8".into())));
 }
+
+fn svg(attrs: &str) -> Vec<u8> {
+    format!("<svg xmlns=\"http://www.w3.org/2000/svg\" {attrs}/>").into_bytes()
+}
+
+#[test]
+fn svg_percent_multiplies_viewbox() {
+    assert_eq!(
+        size(probe(
+            &svg("width=\"1000000%\" height=\"50%\" viewBox=\"0 0 30 20\""),
+            &lim()
+        )),
+        (300_000, 10)
+    );
+}
+
+#[test]
+fn svg_one_sided_width_uses_viewbox_for_missing_side() {
+    assert_eq!(
+        size(probe(&svg("width=\"1\" viewBox=\"0 0 100 50\""), &lim())),
+        (1, 50)
+    );
+    assert_eq!(
+        size(probe(&svg("height=\"7\" viewBox=\"0 0 100 50\""), &lim())),
+        (100, 7)
+    );
+}
+
+#[test]
+fn svg_no_viewbox_one_side_is_corrupt() {
+    for a in [
+        "width=\"10\"",
+        "height=\"10\"",
+        "width=\"50%\" height=\"50%\"",
+    ] {
+        assert_eq!(
+            probe(&svg(a), &lim()),
+            Err(ForgeError::Corrupt("svg has no size".into())),
+            "{a}"
+        );
+    }
+}
+
+#[test]
+fn svg_zero_or_negative_size_is_corrupt() {
+    for a in [
+        "width=\"0\" height=\"5\"",
+        "width=\"-3\" height=\"5\"",
+        "width=\"5\" height=\"0\" viewBox=\"0 0 9 9\"",
+        "width=\"-1\" viewBox=\"0 0 9 9\"",
+    ] {
+        assert_eq!(
+            probe(&svg(a), &lim()),
+            Err(ForgeError::Corrupt("svg has no size".into())),
+            "{a}"
+        );
+    }
+}
