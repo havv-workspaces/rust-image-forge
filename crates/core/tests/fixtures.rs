@@ -213,3 +213,31 @@ pub fn avif_without_ispe() -> Vec<u8> {
     out.extend_from_slice(&bmff_box(b"meta", &[0, 0, 0, 0]));
     out
 }
+
+fn ico_dir(entries: &[(u8, u8, &[u8])]) -> Vec<u8> {
+    let mut out = vec![0, 0, 1, 0];
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    let mut offset = 6 + 16 * entries.len();
+    for (w, h, data) in entries {
+        out.extend_from_slice(&[*w, *h, 0, 0, 1, 0, 32, 0]);
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(offset as u32).to_le_bytes());
+        offset += data.len();
+    }
+    for (_, _, data) in entries {
+        out.extend_from_slice(data);
+    }
+    out
+}
+
+/// ICO whose single entry is an embedded PNG (directory dims given, 0 means 256).
+pub fn ico_with_png(dir_w: u8, dir_h: u8, png: &[u8]) -> Vec<u8> {
+    ico_dir(&[(dir_w, dir_h, png)])
+}
+
+/// ICO with BMP-style (non-PNG) entries; payload is opaque filler.
+pub fn ico_bmp_style(sizes: &[(u8, u8)]) -> Vec<u8> {
+    let filler = [0u8; 40];
+    let entries: Vec<(u8, u8, &[u8])> = sizes.iter().map(|&(w, h)| (w, h, &filler[..])).collect();
+    ico_dir(&entries)
+}

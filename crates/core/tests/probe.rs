@@ -337,3 +337,55 @@ fn random_bytes_never_panic() {
         }
     }
 }
+
+#[test]
+fn ico_bmp_style_uses_largest_entry_and_zero_means_256() {
+    let p = probe(
+        &fixtures::ico_bmp_style(&[(16, 16), (48, 48), (0, 0)]),
+        &lim(),
+    )
+    .unwrap();
+    assert_eq!(
+        p,
+        Probe {
+            format: Format::Ico,
+            width: 256,
+            height: 256,
+            animated: false
+        }
+    );
+    let p = probe(&fixtures::ico_bmp_style(&[(32, 16), (16, 16)]), &lim()).unwrap();
+    assert_eq!((p.width, p.height), (32, 16));
+}
+
+#[test]
+fn ico_png_entry_uses_png_ihdr_dims() {
+    let png = fixtures::png(40, 30, [1, 2, 3, 255]);
+    let p = probe(&fixtures::ico_with_png(0, 0, &png), &lim()).unwrap();
+    assert_eq!((p.format, p.width, p.height), (Format::Ico, 40, 30));
+}
+
+#[test]
+fn ico_truncated_directory_is_corrupt() {
+    let ico = fixtures::ico_bmp_style(&[(16, 16), (32, 32)]);
+    for cut in [6usize, 10, 21, 30] {
+        let r = probe(&ico[..cut], &lim());
+        assert!(matches!(r, Err(ForgeError::Corrupt(_))), "cut {cut}: {r:?}");
+    }
+    // entry offset pointing outside the file
+    let mut bad = ico.clone();
+    bad[6 + 12..6 + 16].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(matches!(probe(&bad, &lim()), Err(ForgeError::Corrupt(_))));
+}
+
+#[test]
+fn ico_png_pixel_bomb_is_refused() {
+    let bomb = fixtures::png_with_header_dims(100_000, 100_000);
+    let r = probe(&fixtures::ico_with_png(0, 0, &bomb), &lim());
+    assert_eq!(
+        r,
+        Err(ForgeError::TooManyPixels {
+            pixels: 10_000_000_000
+        })
+    );
+}

@@ -36,8 +36,8 @@ pub struct Probe {
 
 const SVG_SNIFF_WINDOW: usize = 1024;
 const DECODER_MAX_ALLOC: u64 = 16 << 20;
-const SVG_MAX_NODES: u32 = 200_000;
-const SVG_MAX_DEPTH: usize = 128;
+const SVG_MAX_ROOT_TAG: usize = 64 * 1024;
+const ICO_MAX_ENTRIES: usize = 256;
 const BMFF_MAX_DEPTH: u8 = 6;
 const BMFF_MAX_BOXES: u32 = 4096;
 const AVIF_MAX_COMPAT_BRANDS: usize = 32;
@@ -126,6 +126,14 @@ fn corrupt(msg: &'static str) -> ForgeError {
 }
 
 /// Validate size limits and read dimensions from the header without decoding pixels.
+///
+/// Known limits of this gate:
+/// - TGA v1 files have no magic bytes and are reported as `UnknownFormat` (only v2 files
+///   with the `TRUEVISION-XFILE` footer are detected).
+/// - The header read has a 16 MiB cumulative allocation budget, so a PNG with very large
+///   metadata chunks (for example a huge `iCCP`) can yield `Corrupt("png exceeds decoder limits")`.
+/// - SVG size comes from the root `<svg>` tag only; the body is never parsed here, so the
+///   converter must bound `<use>` count and referenced-subtree size itself.
 pub fn probe(bytes: &[u8], limits: &Limits) -> Result<Probe, ForgeError> {
     let len = bytes.len() as u64;
     if len > limits.max_bytes {
@@ -145,6 +153,7 @@ pub fn probe(bytes: &[u8], limits: &Limits) -> Result<Probe, ForgeError> {
     let (width, height) = match format {
         Format::Svg => svg_dims(bytes)?,
         Format::Avif => avif_dims(bytes)?,
+        Format::Ico => ico_dims(bytes)?,
         _ => header_dims(bytes, format)?,
     };
     if width == 0 || height == 0 {
@@ -176,12 +185,11 @@ fn header_dims(bytes: &[u8], format: Format) -> Result<(u32, u32), ForgeError> {
         Format::Gif => image::ImageFormat::Gif,
         Format::WebP => image::ImageFormat::WebP,
         Format::Bmp => image::ImageFormat::Bmp,
-        Format::Ico => image::ImageFormat::Ico,
         Format::Tiff => image::ImageFormat::Tiff,
         Format::Tga => image::ImageFormat::Tga,
         Format::Qoi => image::ImageFormat::Qoi,
         Format::Pnm => image::ImageFormat::Pnm,
-        Format::Avif | Format::Svg => {
+        Format::Avif | Format::Svg | Format::Ico => {
             return Err(ForgeError::Unsupported {
                 format,
                 write: false,
@@ -206,7 +214,6 @@ fn header_dims(bytes: &[u8], format: Format) -> Result<(u32, u32), ForgeError> {
             Format::Gif => "gif header invalid",
             Format::WebP => "webp header invalid",
             Format::Bmp => "bmp header invalid",
-            Format::Ico => "ico header invalid",
             Format::Tiff => "tiff header invalid",
             Format::Tga => "tga header invalid",
             Format::Qoi => "qoi header invalid",
@@ -242,95 +249,174 @@ fn skip_tag(b: &[u8], mut i: usize) -> Option<(usize, bool)> {
     None
 }
 
-/// Linear, non-recursive scan of element nesting depth. Stops (returns `false`) at the
-/// first construct it cannot follow; the real parser then reports the error.
-fn svg_too_deep(b: &[u8]) -> bool {
-    let (mut i, mut depth) = (0usize, 0usize);
-    while let Some(off) = b.get(i..).and_then(|r| r.iter().position(|&c| c == b'<')) {
-        let lt = i + off;
-        let rest = b.get(lt..).unwrap_or_default();
-        let next = if rest.starts_with(b"<!--") {
-            skip_to(b, lt + 4, b"-->")
-        } else if rest.starts_with(b"<![CDATA[") {
-            skip_to(b, lt + 9, b"]]>")
-        } else if rest.starts_with(b"<?") {
-            skip_to(b, lt + 2, b"?>")
-        } else if rest.starts_with(b"<!") {
-            skip_to(b, lt + 2, b">")
-        } else if rest.starts_with(b"</") {
-            depth = depth.saturating_sub(1);
-            skip_to(b, lt + 2, b">")
-        } else {
-            skip_tag(b, lt + 1).map(|(n, selfclose)| {
-                if !selfclose {
-                    depth += 1;
-                }
-                n
-            })
-        };
-        if depth > SVG_MAX_DEPTH {
-            return true;
+/// Skip a `<!DOCTYPE ...>` that has no internal subset; `[` (outside quotes) is refused.
+fn skip_doctype(b: &[u8], mut i: usize) -> Result<usize, ForgeError> {
+    let mut quote: Option<u8> = None;
+    while let Some(&c) = b.get(i) {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, b'"' | b'\'') => quote = Some(c),
+            (None, b'[') => return Err(corrupt("svg DTD not supported")),
+            (None, b'>') => return Ok(i + 1),
+            _ => {}
         }
-        match next {
-            Some(n) => i = n,
-            None => return false,
-        }
+        i += 1;
     }
-    false
+    Err(corrupt("svg parse failed"))
 }
 
-fn svg_dims(bytes: &[u8]) -> Result<(u32, u32), ForgeError> {
-    // No external resource of any kind is ever loaded: both href resolvers refuse.
-    let opt = usvg::Options {
-        image_href_resolver: usvg::ImageHrefResolver {
-            resolve_data: Box::new(|_, _, _| None),
-            resolve_string: Box::new(|_, _| None),
-        },
-        ..usvg::Options::default()
+/// Convert an SVG length attribute to pixels; `None` for percentages or unusable values.
+/// em/ex are approximated as 16/8 px (no font is consulted).
+fn svg_length_px(s: &str) -> Option<f64> {
+    use svgtypes::LengthUnit as U;
+    let l: svgtypes::Length = s.parse().ok()?;
+    let k = match l.unit {
+        U::None | U::Px => 1.0,
+        U::Pt => 4.0 / 3.0,
+        U::Pc => 16.0,
+        U::Mm => 96.0 / 25.4,
+        U::Cm => 96.0 / 2.54,
+        U::In => 96.0,
+        U::Em => 16.0,
+        U::Ex => 8.0,
+        U::Percent => return None,
     };
-    let text = std::str::from_utf8(bytes).map_err(|_| corrupt("svg is not utf-8"))?;
-    // roxmltree's own parser recurses per nesting level, so the depth must be bounded by a
-    // lexical scan BEFORE parsing.
-    if svg_too_deep(bytes) {
-        return Err(corrupt("svg too deeply nested"));
+    let px = l.number * k;
+    (px.is_finite() && px > 0.0).then_some(px)
+}
+
+fn svg_to_u32(v: f64) -> Result<u32, ForgeError> {
+    let c = v.ceil();
+    if c.is_finite() && c > 0.0 && c <= f64::from(u32::MAX) {
+        Ok(c as u32)
+    } else {
+        Err(corrupt("svg size out of range"))
     }
-    // DTDs (entities) are refused outright: roxmltree bounds nesting but not the total
-    // expansion, so an entity bomb would burn unbounded time and memory.
+}
+
+/// SVG size from the ROOT start tag only. The document body is never parsed or walked, so
+/// `<use>` expansion, deep nesting and entity tricks cannot cost anything here. The prolog
+/// (BOM, declaration, PIs, comments, DOCTYPE without internal subset) is skipped lexically;
+/// an external DOCTYPE id is skipped, never fetched.
+fn svg_dims(bytes: &[u8]) -> Result<(u32, u32), ForgeError> {
+    let b = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    let mut i = 0usize;
+    let root = loop {
+        i += b
+            .get(i..)
+            .unwrap_or_default()
+            .iter()
+            .take_while(|c| c.is_ascii_whitespace())
+            .count();
+        let rest = b.get(i..).unwrap_or_default();
+        let next = if rest.starts_with(b"<?") {
+            skip_to(b, i + 2, b"?>")
+        } else if rest.starts_with(b"<!--") {
+            skip_to(b, i + 4, b"-->")
+        } else if rest.starts_with(b"<!DOCTYPE") {
+            Some(skip_doctype(b, i + 9)?)
+        } else if rest.first() == Some(&b'<') && !matches!(rest.get(1), Some(b'!' | b'?' | b'/')) {
+            break i;
+        } else {
+            None
+        };
+        i = next.ok_or_else(|| corrupt("svg parse failed"))?;
+    };
+    let window = b.get(root..).unwrap_or_default();
+    let window = window.get(..SVG_MAX_ROOT_TAG + 1).unwrap_or(window);
+    let (end, selfclose) = match skip_tag(window, 1) {
+        Some((end, sc)) if end <= SVG_MAX_ROOT_TAG => (end, sc),
+        Some(_) => return Err(corrupt("svg root tag too large")),
+        None if window.len() > SVG_MAX_ROOT_TAG => return Err(corrupt("svg root tag too large")),
+        None => return Err(corrupt("svg parse failed")),
+    };
+    let tag = window
+        .get(..end)
+        .ok_or_else(|| corrupt("svg parse failed"))?;
+    let tag = std::str::from_utf8(tag).map_err(|_| corrupt("svg is not utf-8"))?;
+    let name = tag
+        .get(1..)
+        .and_then(|t| {
+            t.split(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
+                .next()
+        })
+        .unwrap_or_default();
+    if name != "svg" && !name.ends_with(":svg") {
+        return Err(corrupt("svg parse failed"));
+    }
+    // Parse only this slice, closed as an empty document, with DTDs refused.
+    let xml = if selfclose {
+        tag.to_owned()
+    } else {
+        format!("{tag}</{name}>")
+    };
     let doc = roxmltree::Document::parse_with_options(
-        text,
+        &xml,
         roxmltree::ParsingOptions {
             allow_dtd: false,
-            nodes_limit: SVG_MAX_NODES,
+            nodes_limit: 16,
         },
     )
-    .map_err(|e| match e {
-        roxmltree::Error::NodesLimitReached => corrupt("svg too complex"),
-        _ => corrupt("svg parse failed"),
-    })?;
-    // usvg recurses over the tree; bound the depth first, without recursing ourselves.
-    let mut stack = vec![(doc.root(), 0usize)];
-    while let Some((node, depth)) = stack.pop() {
-        if depth > SVG_MAX_DEPTH {
-            return Err(corrupt("svg too deeply nested"));
+    .map_err(|_| corrupt("svg parse failed"))?;
+    let el = doc.root_element();
+    let w = el.attribute("width").and_then(svg_length_px);
+    let h = el.attribute("height").and_then(svg_length_px);
+    let vb = el
+        .attribute("viewBox")
+        .and_then(|v| v.parse::<svgtypes::ViewBox>().ok())
+        .filter(|v| v.w.is_finite() && v.h.is_finite() && v.w > 0.0 && v.h > 0.0);
+    let (w, h) = match (w, h, vb) {
+        (Some(w), Some(h), _) => (w, h),
+        (Some(w), None, Some(v)) => (w, w * v.h / v.w),
+        (None, Some(h), Some(v)) => (h * v.w / v.h, h),
+        (None, None, Some(v)) => (v.w, v.h),
+        _ => return Err(corrupt("svg has no size")),
+    };
+    Ok((svg_to_u32(w)?, svg_to_u32(h)?))
+}
+
+fn le16(b: &[u8], o: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(
+        b.get(o..o.checked_add(2)?)?.try_into().ok()?,
+    ))
+}
+
+/// ICO size from the directory (largest entry). PNG entries are read from their IHDR; the
+/// `image` ICO decoder is never used here because it builds the inner PNG decoder with no
+/// allocation limits.
+fn ico_dims(b: &[u8]) -> Result<(u32, u32), ForgeError> {
+    let count = usize::from(le16(b, 4).ok_or_else(|| corrupt("ico directory truncated"))?);
+    if count == 0 {
+        return Err(corrupt("ico has no images"));
+    }
+    let mut best: Option<(u32, u32)> = None;
+    for i in 0..count.min(ICO_MAX_ENTRIES) {
+        let entry = i
+            .checked_mul(16)
+            .and_then(|o| o.checked_add(6))
+            .and_then(|o| b.get(o..o.checked_add(16)?))
+            .ok_or_else(|| corrupt("ico directory truncated"))?;
+        let offset = le32(entry, 12).and_then(|o| usize::try_from(o).ok());
+        let data = offset
+            .and_then(|o| b.get(o..))
+            .ok_or_else(|| corrupt("ico entry out of range"))?;
+        let dims = if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+            png_ihdr_dims(data).ok_or_else(|| corrupt("ico png invalid"))?
+        } else {
+            let dim = |v: Option<&u8>| match v {
+                Some(0) => 256,
+                Some(&n) => u32::from(n),
+                None => 0,
+            };
+            (dim(entry.first()), dim(entry.get(1)))
+        };
+        let area = |d: (u32, u32)| u64::from(d.0) * u64::from(d.1);
+        if best.is_none_or(|b| area(dims) > area(b)) {
+            best = Some(dims);
         }
-        stack.extend(
-            node.children()
-                .filter(|c| c.is_element())
-                .map(|c| (c, depth + 1)),
-        );
     }
-    let tree = usvg::Tree::from_xmltree(&doc, &opt).map_err(|e| match e {
-        usvg::Error::InvalidSize => corrupt("svg has no usable size"),
-        usvg::Error::ElementsLimitReached => corrupt("svg too complex"),
-        _ => corrupt("svg parse failed"),
-    })?;
-    let size = tree.size();
-    let (w, h) = (size.width(), size.height());
-    if !(w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0) {
-        return Err(corrupt("svg has no usable size"));
-    }
-    // `as` saturates for f32 -> u32.
-    Ok((w.ceil() as u32, h.ceil() as u32))
+    best.ok_or_else(|| corrupt("ico has no images"))
 }
 
 // ---- AVIF (ISOBMFF `ispe`) ----

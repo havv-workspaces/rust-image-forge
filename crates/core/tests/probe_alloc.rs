@@ -9,7 +9,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
-use image_forge_core::{Limits, probe};
+use image_forge_core::{Format, Limits, Probe, probe};
 
 struct Counting;
 static CUR: AtomicUsize = AtomicUsize::new(0);
@@ -47,22 +47,47 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static A: Counting = Counting;
 
+fn measure(input: &[u8]) -> (Result<Probe, image_forge_core::ForgeError>, usize) {
+    let base = CUR.load(Relaxed);
+    PEAK.store(base, Relaxed);
+    let start = Instant::now();
+    let r = probe(input, &Limits::default());
+    let peak_delta = PEAK.load(Relaxed) - base;
+    assert!(start.elapsed() < Duration::from_secs(2));
+    (r, peak_delta)
+}
+
 #[test]
-fn big_iccp_png_probe_stays_within_budget() {
+fn iccp_bombs_stay_within_budget() {
     let png = fixtures::png_with_big_iccp(64 << 20); // inflates to 64 MiB
     assert!(
         png.len() < 200_000,
         "fixture must stay small, got {}",
         png.len()
     );
-    let base = CUR.load(Relaxed);
-    PEAK.store(base, Relaxed);
-    let start = Instant::now();
-    let _ = probe(&png, &Limits::default());
-    let peak_delta = PEAK.load(Relaxed) - base;
-    assert!(start.elapsed() < Duration::from_secs(2));
-    assert!(
-        peak_delta < (24 << 20),
-        "peak allocation {peak_delta} bytes"
+    let ico = fixtures::ico_with_png(0, 0, &png);
+
+    let (r, peak) = measure(&png);
+    assert!(peak < (24 << 20), "png peak allocation {peak} bytes");
+    assert_eq!(
+        r,
+        Ok(Probe {
+            format: Format::Png,
+            width: 1,
+            height: 1,
+            animated: false
+        })
+    );
+
+    let (r, peak) = measure(&ico);
+    assert!(peak < (24 << 20), "ico peak allocation {peak} bytes");
+    assert_eq!(
+        r,
+        Ok(Probe {
+            format: Format::Ico,
+            width: 1,
+            height: 1,
+            animated: false
+        })
     );
 }
