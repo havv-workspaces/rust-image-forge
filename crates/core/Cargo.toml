@@ -17,3 +17,5 @@ svgtypes = { version = "0.15", default-features = false }
 
 [dev-dependencies]
 flate2 = "1"
+# Differential tests only (probe vs usvg size rules); never a normal dependency.
+usvg = { version = "=0.45.1", default-features = false }

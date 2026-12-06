@@ -210,3 +210,36 @@ fn svg_zero_or_negative_size_is_corrupt() {
         );
     }
 }
+
+/// usvg rebuilds the viewBox in f32 (`right = x + w`) and drops it unless `left < right`;
+/// the probe must not under-report what the rasteriser will produce.
+#[test]
+fn svg_viewbox_is_checked_in_f32_like_usvg() {
+    for a in [
+        "width=\"40000%\" height=\"40000%\" viewBox=\"0 0 1e-50 1e-50\"",
+        "width=\"40000%\" height=\"40000%\" viewBox=\"1000000 1000000 0.01 0.01\"",
+        "width=\"100%\" height=\"100%\" viewBox=\"16777216 0 1 1\"",
+    ] {
+        assert_eq!(
+            probe(&svg(a), &lim()),
+            Err(ForgeError::Corrupt("svg has no size".into())),
+            "{a}"
+        );
+    }
+    // f32: 1000000 + 0.032 rounds to 1000000.0625, so the box is 0.0625 wide (usvg 437.5).
+    assert_eq!(
+        size(probe(
+            &svg("width=\"700000%\" height=\"700000%\" viewBox=\"1000000 1000000 0.032 0.032\""),
+            &lim()
+        )),
+        (438, 438)
+    );
+    // Explicit px sides ignore an invalid viewBox, as in usvg.
+    assert_eq!(
+        size(probe(
+            &svg("width=\"5\" height=\"6\" viewBox=\"0 0 1e-50 1e-50\""),
+            &lim()
+        )),
+        (5, 6)
+    );
+}

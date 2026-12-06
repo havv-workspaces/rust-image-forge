@@ -270,14 +270,23 @@ fn skip_doctype(b: &[u8], mut i: usize) -> Result<usize, ForgeError> {
     Err(corrupt("svg parse failed"))
 }
 
-/// One resolved SVG width/height attribute.
+/// One resolved SVG width/height attribute. Values are `f32` because usvg computes the
+/// document size in `f32`; doing the arithmetic in `f64` could under-report it.
 enum SvgDim {
     Missing,
-    Px(f64),
-    Percent(f64),
+    Px(f32),
+    /// The attribute's number as usvg uses it: `number as f32 / 100.0`.
+    Percent(f32),
 }
 
-/// Parse an SVG length like usvg 0.45 `resolve_svg_size`: unparsable means "missing";
+/// usvg's default `dpi`.
+const SVG_DPI: f32 = 96.0;
+/// Fixed font size for em/ex (usvg's default is 12, so 16 never under-reports it unless
+/// the document sets its own `font-size`).
+const SVG_FONT_SIZE: f32 = 16.0;
+
+/// Parse an SVG length like usvg 0.45.1 `resolve_svg_size` / `units::convert_length`, in
+/// the same `f32` operation order: unparsable means "missing" (usvg's default 100%);
 /// zero/negative or non-finite values are an error. em/ex are approximated as 16/8 px
 /// (the CSS `font-size` is NOT consulted, so a document that sets a huge font-size can
 /// rasterise larger than reported here; the converter must re-check its canvas).
@@ -289,32 +298,64 @@ fn svg_dim(s: Option<&str>) -> Result<SvgDim, ForgeError> {
     if !(l.number.is_finite() && l.number > 0.0) {
         return Err(corrupt("svg has no size"));
     }
-    let k = match l.unit {
-        U::None | U::Px => 1.0,
-        U::Pt => 4.0 / 3.0,
-        U::Pc => 16.0,
-        U::Mm => 96.0 / 25.4,
-        U::Cm => 96.0 / 2.54,
-        U::In => 96.0,
-        U::Em => 16.0,
-        U::Ex => 8.0,
-        U::Percent => return Ok(SvgDim::Percent(l.number / 100.0)),
-    };
-    Ok(SvgDim::Px(l.number * k))
+    let n = l.number as f32;
+    Ok(SvgDim::Px(match l.unit {
+        U::None | U::Px => n,
+        U::Em => n * SVG_FONT_SIZE,
+        U::Ex => n * SVG_FONT_SIZE / 2.0,
+        U::In => n * SVG_DPI,
+        U::Cm => n * SVG_DPI / 2.54,
+        U::Mm => n * SVG_DPI / 25.4,
+        U::Pt => n * SVG_DPI / 72.0,
+        U::Pc => n * SVG_DPI / 6.0,
+        U::Percent => return Ok(SvgDim::Percent(n / 100.0)),
+    }))
 }
 
-fn svg_resolve(d: SvgDim, view_box_side: Option<f64>) -> Result<f64, ForgeError> {
+/// The viewBox as usvg 0.45.1 `parse_viewbox` builds it: svgtypes parses it in `f64` and
+/// rejects `w <= 0` / `h <= 0`, then tiny-skia-path 0.11.4 `NonZeroRect::from_xywh` casts
+/// every number to `f32`, computes `right = w + x` and `bottom = h + y` in `f32` and keeps
+/// the box only if all four edges are finite, `left < right`, `top < bottom` and both
+/// spans (computed in `f64`) lie strictly inside the `f32` range. Width and height are
+/// then `right - left` and `bottom - top` in `f32`. A rejected box counts as absent.
+fn svg_view_box(attr: Option<&str>) -> Option<(f32, f32)> {
+    let v = attr?.parse::<svgtypes::ViewBox>().ok()?;
+    let (left, top) = (v.x as f32, v.y as f32);
+    let (right, bottom) = (v.w as f32 + left, v.h as f32 + top);
+    let span_ok = |hi: f32, lo: f32| {
+        let n = f64::from(hi) - f64::from(lo);
+        n > f64::from(f32::MIN) && n < f64::from(f32::MAX)
+    };
+    let valid = [left, top, right, bottom].iter().all(|e| e.is_finite())
+        && left < right
+        && top < bottom
+        && span_ok(right, left)
+        && span_ok(bottom, top);
+    valid.then_some((right - left, bottom - top))
+}
+
+/// usvg: a percent side is `view_box_side * (number / 100)` in `f32`, a missing side is
+/// 100%. Without a valid viewBox usvg falls back to a 100x100 default; the probe is
+/// stricter and refuses (`svg has no size`).
+fn svg_resolve(d: SvgDim, view_box_side: Option<f32>) -> Result<f32, ForgeError> {
     match (d, view_box_side) {
         (SvgDim::Px(v), _) => Ok(v),
         (SvgDim::Percent(p), Some(side)) => Ok(side * p),
+        // usvg computes `side * (100.0 / 100.0)`, which is exactly `side`.
         (SvgDim::Missing, Some(side)) => Ok(side),
         _ => Err(corrupt("svg has no size")),
     }
 }
 
-fn svg_to_u32(v: f64) -> Result<u32, ForgeError> {
-    let c = v.ceil();
-    if c.is_finite() && c > 0.0 && c <= f64::from(u32::MAX) {
+/// usvg's `Size::from_wh` requires a finite value > 0. Rasterisers then round
+/// (`Size::to_int_size`: `max(1, round)`); the probe takes the ceiling, which is never
+/// smaller.
+fn svg_to_u32(v: f32) -> Result<u32, ForgeError> {
+    if v.is_nan() || v <= 0.0 {
+        return Err(corrupt("svg has no size"));
+    }
+    let c = f64::from(v).ceil();
+    if c.is_finite() && c <= f64::from(u32::MAX) {
         Ok(c as u32)
     } else {
         Err(corrupt("svg size out of range"))
@@ -386,12 +427,9 @@ fn svg_dims(bytes: &[u8]) -> Result<(u32, u32), ForgeError> {
     )
     .map_err(|_| corrupt("svg parse failed"))?;
     let el = doc.root_element();
-    let vb = el
-        .attribute("viewBox")
-        .and_then(|v| v.parse::<svgtypes::ViewBox>().ok())
-        .filter(|v| v.w.is_finite() && v.h.is_finite() && v.w > 0.0 && v.h > 0.0);
-    let w = svg_resolve(svg_dim(el.attribute("width"))?, vb.map(|v| v.w))?;
-    let h = svg_resolve(svg_dim(el.attribute("height"))?, vb.map(|v| v.h))?;
+    let vb = svg_view_box(el.attribute("viewBox"));
+    let w = svg_resolve(svg_dim(el.attribute("width"))?, vb.map(|v| v.0))?;
+    let h = svg_resolve(svg_dim(el.attribute("height"))?, vb.map(|v| v.1))?;
     Ok((svg_to_u32(w)?, svg_to_u32(h)?))
 }
 
