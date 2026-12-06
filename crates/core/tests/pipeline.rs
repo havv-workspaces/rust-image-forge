@@ -1206,3 +1206,340 @@ fn svg_source_size_is_capped_at_2_mib() {
     );
     assert!(prepare(ok.as_bytes(), &Options::default(), &lim()).is_ok());
 }
+
+// ---- fix round 3: strict CSS allow-list ----
+
+fn css_deep(style: &str, depth: usize) -> String {
+    format!(
+        "{SVG_H}<style>{style}</style>{}<rect width=\"1\" height=\"1\"/>{}</svg>",
+        "<g>".repeat(depth),
+        "</g>".repeat(depth)
+    )
+}
+
+const STYLE_TOO: &str = "svg stylesheet too complex";
+
+#[test]
+fn svg_css_quote_desync_is_refused() {
+    let hostile = "nope * * * * * *{fill:red}";
+    for (name, sheet) in [
+        ("double quote", format!("a\"{{}} {hostile} b\"{{}}")),
+        ("single quote", format!("a'{{}} {hostile} b'{{}}")),
+        ("escaped quote", format!("a\\\"{{}} {hostile} b\"{{}}")),
+        ("decl quote", format!("x{{a:\"}} {hostile} y{{b:\"}}")),
+        ("import brace", format!("@import \"{{\"; {hostile} ")),
+        ("bracket quote", format!("a[b=\"]\"] {{}} {hostile} ")),
+        ("unclosed attr", format!("a[b=\"x\"{{}} {hostile} c\"{{}}")),
+        (
+            "comment in selector",
+            "nope /**/ * /**/ * /**/ * /**/ *{fill:red}".to_string(),
+        ),
+        ("media", format!("@media screen {{ {hostile} }}")),
+        (
+            "media print",
+            "@media print { .noprint { display: none } }".to_string(),
+        ),
+        (
+            "keyframes",
+            "@keyframes k { from { opacity: 0 } }".to_string(),
+        ),
+        ("tilde", "a ~ b{fill:red}".to_string()),
+        (
+            "functional pseudo",
+            "rect:nth-child(2n+1){fill:red}".to_string(),
+        ),
+        ("unicode", "r\u{e9}ct{fill:red}".to_string()),
+        ("unbalanced", ".a{fill:red".to_string()),
+    ] {
+        let start = Instant::now();
+        let r = prepare(
+            css_deep(&sheet, 120).as_bytes(),
+            &Options::default(),
+            &lim(),
+        );
+        assert_eq!(r.err(), Some(ForgeError::Corrupt(STYLE_TOO)), "{name}");
+        assert!(start.elapsed() < Duration::from_secs(2), "{name}");
+    }
+    // a style element with two text children (split by an XML comment) is refused
+    let split = format!("{SVG_H}<style>.a{{fill:red}}<!-- x -->.b{{fill:blue}}</style></svg>");
+    assert_eq!(
+        prepare(split.as_bytes(), &Options::default(), &lim()).err(),
+        Some(ForgeError::Corrupt(STYLE_TOO))
+    );
+}
+
+#[test]
+fn svg_css_declaration_work_is_bounded() {
+    let decls = |decl: &str, n: usize, elems: usize| {
+        format!(
+            "{SVG_H}<style>*{{{}}}</style>{}</svg>",
+            decl.repeat(n),
+            "<g/>".repeat(elems)
+        )
+    };
+    svg_fast_err(
+        "fill x28k, 10k g",
+        decls("fill:red;", 28_000, 10_000),
+        Options::default(),
+        STYLE_TOO,
+    );
+    svg_fast_err(
+        "fill x28k, 100k g",
+        decls("fill:red;", 28_000, 100_000),
+        Options::default(),
+        STYLE_TOO,
+    );
+    svg_fast_err(
+        "font x23k, 10k g",
+        decls("font:1px a;", 23_000, 10_000),
+        Options::default(),
+        STYLE_TOO,
+    );
+    // within the declaration count but weighted shorthands times elements
+    svg_fast_err(
+        "font x500, 2k g",
+        decls("font:1px a;", 500, 2_000),
+        Options::default(),
+        STYLE_TOO,
+    );
+    let clone = format!(
+        "{SVG_H}<style>{}*{{{}}}</style><g/></svg>",
+        "*,".repeat(200),
+        "a:b;".repeat(60_000)
+    );
+    svg_fast_err("list clone", clone, Options::default(), STYLE_TOO);
+    // a list of 100 selectors sharing 2000 declarations is 2e5 cloned declarations
+    let clone2 = format!(
+        "{SVG_H}<style>{}g{{{}}}</style><g/></svg>",
+        "g,".repeat(99),
+        "a:b;".repeat(2000)
+    );
+    svg_fast_err("list clone 2", clone2, Options::default(), STYLE_TOO);
+}
+
+const ILLUSTRATOR: &str = r##"<?xml version="1.0" encoding="UTF-8"?>
+<svg id="Layer_1" data-name="Layer 1" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 512 512">
+  <defs>
+    <style>
+      .cls-1 {
+        fill: url(#linear-gradient);
+      }
+
+      .cls-2, .cls-3 {
+        fill: #fff;
+      }
+
+      .cls-4 {
+        fill: #1d1d1b;
+      }
+
+      .cls-3 {
+        opacity: .5;
+      }
+
+      .cls-5 {
+        fill: none;
+        stroke: #e30613;
+        stroke-miterlimit: 10;
+        stroke-width: 4px;
+      }
+
+      .cls-6 {
+        clip-path: url(#clippath);
+      }
+    </style>
+    <clipPath id="clippath">
+      <rect class="cls-2" x="32" y="32" width="448" height="448" rx="64" ry="64"/>
+    </clipPath>
+    <linearGradient id="linear-gradient" x1="0" y1="256" x2="512" y2="256" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#009fe3"/>
+      <stop offset=".5" stop-color="#312783"/>
+      <stop offset="1" stop-color="#e6007e"/>
+    </linearGradient>
+  </defs>
+  <g class="cls-6">
+    <rect class="cls-1" width="512" height="512"/>
+    <circle class="cls-3" cx="256" cy="256" r="160"/>
+    <path class="cls-4" d="M176,176h160v160h-160z"/>
+    <path class="cls-5" d="M64,448L448,64"/>
+  </g>
+</svg>"##;
+
+/// Inkscape-style sheet: `@import`, `@font-face`, namespace selectors, attribute
+/// selectors with a quoted value, `:first-child`, comments, all inside CDATA. (The
+/// reviewer's sample also had `@media print`, which the strict parser refuses.)
+const INKSCAPE: &str = r##"<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<!-- Created with Inkscape (http://www.inkscape.org/) -->
+<svg width="210mm" height="148mm" viewBox="0 0 210 148" version="1.1" id="svg5"
+   inkscape:version="1.3 (0e150ed6c4, 2023-07-21)" sodipodi:docname="drawing.svg"
+   xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape"
+   xmlns:sodipodi="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd"
+   xmlns:xlink="http://www.w3.org/1999/xlink"
+   xmlns="http://www.w3.org/2000/svg" xmlns:svg="http://www.w3.org/2000/svg">
+  <sodipodi:namedview id="namedview7" pagecolor="#ffffff" bordercolor="#000000" inkscape:document-units="mm"/>
+  <defs id="defs2">
+    <style type="text/css" id="style1"><![CDATA[
+      /* Inkscape stylesheet */
+      @import url("theme.css");
+      @font-face { font-family: "Roboto"; src: url("data:font/woff2;base64,AAAA") format("woff2"); }
+      svg|rect.hl, svg|circle.hl { stroke: #ff0000; stroke-width: 0.5; }
+      #layer1 > g path:first-child { fill-opacity: 0.9; }
+      [inkscape|label="Layer 1"] path { stroke-linejoin: round; }
+      g rect { stroke: none }
+      svg .a > .b { fill: #0000ff; }
+    ]]></style>
+    <linearGradient inkscape:collect="always" id="linearGradient1">
+      <stop style="stop-color:#ffcc00;stop-opacity:1;" offset="0" id="stop1"/>
+      <stop style="stop-color:#ffcc00;stop-opacity:0;" offset="1" id="stop2"/>
+    </linearGradient>
+    <radialGradient inkscape:collect="always" xlink:href="#linearGradient1" id="radialGradient3"
+       cx="105" cy="74" fx="105" fy="74" r="60" gradientUnits="userSpaceOnUse"/>
+    <filter style="color-interpolation-filters:sRGB" inkscape:label="Drop Shadow" id="filter1" x="-0.2" y="-0.2" width="1.4" height="1.4">
+      <feFlood flood-opacity="0.5" flood-color="rgb(0,0,0)" result="flood"/>
+      <feComposite in="flood" in2="SourceGraphic" operator="in" result="composite1"/>
+      <feGaussianBlur in="composite1" stdDeviation="2" result="blur"/>
+      <feOffset dx="2" dy="2" result="offset"/>
+      <feComposite in="SourceGraphic" in2="offset" operator="over" result="composite2"/>
+    </filter>
+  </defs>
+  <g inkscape:label="Layer 1" inkscape:groupmode="layer" id="layer1">
+    <rect style="fill:url(#radialGradient3);stroke:none" id="rect1" width="210" height="148" x="0" y="0"/>
+    <g id="g1">
+      <path style="fill:#3366cc;stroke:#000000;stroke-width:0.5;filter:url(#filter1)" d="M 40,30 L 90,30 L 65,80 Z" id="path1"/>
+      <circle class="hl" cx="150" cy="70" r="30" style="fill:#99cc33" id="circle1"/>
+    </g>
+    <g class="a"><rect class="b" x="0" y="130" width="20" height="18"/></g>
+  </g>
+</svg>"##;
+
+/// Figma-style export: no style sheet, 150 drop-shadow cards with gradients and a clip.
+fn figma_like() -> String {
+    let mut s = String::from(
+        "<svg width=\"1440\" height=\"900\" viewBox=\"0 0 1440 900\" fill=\"none\" xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\">\n<g clip-path=\"url(#clip0_1_2)\">\n<rect width=\"1440\" height=\"900\" fill=\"white\"/>\n",
+    );
+    for i in 0..150 {
+        let (x, y) = (40 + (i % 15) * 92, 40 + (i / 15) * 84);
+        s.push_str(&format!(
+            "<g filter=\"url(#filter{}_d_1_2)\"><rect x=\"{x}\" y=\"{y}\" width=\"80\" height=\"72\" rx=\"8\" fill=\"url(#paint{}_linear_1_2)\"/></g>\n<path d=\"M{} {}H{}\" stroke=\"#1E1E1E\" stroke-opacity=\"0.6\" stroke-width=\"2\" stroke-linecap=\"round\"/>\n",
+            i % 3,
+            i % 4,
+            x + 10,
+            y + 20,
+            x + 70
+        ));
+    }
+    s.push_str("</g><defs>\n");
+    for f in 0..3 {
+        s.push_str(&format!("<filter id=\"filter{f}_d_1_2\" x=\"-4\" y=\"0\" width=\"100\" height=\"100\" filterUnits=\"userSpaceOnUse\" color-interpolation-filters=\"sRGB\"><feFlood flood-opacity=\"0\" result=\"BackgroundImageFix\"/><feColorMatrix in=\"SourceAlpha\" type=\"matrix\" values=\"0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 127 0\" result=\"hardAlpha\"/><feOffset dy=\"4\"/><feGaussianBlur stdDeviation=\"2\"/><feComposite in2=\"hardAlpha\" operator=\"out\"/><feColorMatrix type=\"matrix\" values=\"0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0.25 0\"/><feBlend mode=\"normal\" in2=\"BackgroundImageFix\" result=\"effect1_dropShadow_1_2\"/><feBlend mode=\"normal\" in=\"SourceGraphic\" in2=\"effect1_dropShadow_1_2\" result=\"shape\"/></filter>\n"));
+    }
+    for p in 0..4 {
+        s.push_str(&format!("<linearGradient id=\"paint{p}_linear_1_2\" x1=\"0\" y1=\"0\" x2=\"80\" y2=\"72\" gradientUnits=\"userSpaceOnUse\"><stop stop-color=\"#7B61FF\"/><stop offset=\"0.5\" stop-color=\"#2F80ED\"/><stop offset=\"1\" stop-color=\"#56CCF2\"/></linearGradient>\n"));
+    }
+    s.push_str("<clipPath id=\"clip0_1_2\"><rect width=\"1440\" height=\"900\" fill=\"white\"/></clipPath></defs></svg>");
+    s
+}
+
+#[test]
+fn svg_editor_exports_still_render() {
+    let img = svg_renders("illustrator", ILLUSTRATOR.to_string(), Options::default());
+    assert_eq!(img.dimensions(), (1024, 1024));
+    // the .cls-4 square (off the red diagonal) is #1d1d1b
+    assert_eq!(img.get_pixel(400, 600).0, [0x1d, 0x1d, 0x1b, 255]);
+    let img = svg_renders("inkscape", INKSCAPE.to_string(), Options::default());
+    // `svg .a > .b` paints the bottom-left rect blue
+    assert_eq!(img.get_pixel(30, 650).0, [0, 0, 255, 255]);
+    svg_renders("figma", figma_like(), Options::default());
+    // a dozen class rules with comments, `g rect`, `:first-child`
+    let mut sheet = String::from("/* palette */\n");
+    for i in 0..12 {
+        sheet.push_str(&format!(
+            ".c{i} {{ fill: #{i:02x}0000; stroke: none }} /* rule {i} */\n"
+        ));
+    }
+    sheet.push_str("g rect:first-child { stroke-width: 2px } svg .a > .b { fill: #00ff00 }");
+    let doc = format!(
+        "{SVG_H}<style>{sheet}</style><g><rect class=\"c3\" width=\"50\" height=\"100\"/></g><g class=\"a\"><rect class=\"b\" x=\"50\" width=\"50\" height=\"100\"/></g></svg>"
+    );
+    let img = svg_renders("classes", doc, Options::default());
+    assert_eq!(img.get_pixel(100, 500).0, [3, 0, 0, 255]);
+    assert_eq!(img.get_pixel(900, 500).0, [0, 255, 0, 255]);
+}
+
+/// Deterministic fuzz: mutated style sheets on a depth-120 document never panic and
+/// always answer quickly.
+#[test]
+fn svg_css_mutations_never_hang_or_panic() {
+    let bases = [
+        ".cls-1{fill:#fff} .cls-2, .cls-3{opacity:.5}",
+        "#layer1 > g path:first-child { fill-opacity: 0.9; }",
+        "[inkscape|label=\"x\"] path{stroke:red} svg|rect.hl{stroke:#f00}",
+        "@import url(\"a.css\"); @font-face { font-family: \"R\" } g rect{fill:red}",
+        "nope * * *{fill:red}",
+        "*{font:1px a;marker:url(#m)}",
+    ];
+    let inserts = [
+        "\"",
+        "'",
+        "\\",
+        "{",
+        "}",
+        "@",
+        "/*",
+        "*/",
+        " ",
+        ">",
+        "+",
+        "~",
+        ",",
+        ";",
+        ":",
+        "*",
+        "\u{e9}",
+        "[",
+        "]",
+        "(",
+        ")",
+        "@media x{",
+        "* * * *",
+        "|",
+        "#",
+        ".",
+    ];
+    let mut seed = 0x9E37_79B9u32;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed as usize
+    };
+    let opts = Options {
+        svg_width: Some(16),
+        ..Options::default()
+    };
+    let mut slowest = Duration::ZERO;
+    for _ in 0..3000 {
+        let mut s = bases[next() % bases.len()].to_string();
+        for _ in 0..(1 + next() % 4) {
+            let at = next() % (s.len() + 1);
+            let at = (0..=at).rev().find(|&i| s.is_char_boundary(i)).unwrap_or(0);
+            match next() % 3 {
+                0 => s.insert_str(at, inserts[next() % inserts.len()]),
+                1 => {
+                    let end = (at + 1 + next() % 4).min(s.len());
+                    if s.is_char_boundary(end) {
+                        s.replace_range(at..end, "");
+                    }
+                }
+                _ => {
+                    let piece = s[at..].chars().take(8).collect::<String>();
+                    s.insert_str(at, &piece);
+                }
+            }
+        }
+        let doc = css_deep(&s, 120);
+        let start = Instant::now();
+        let _ = prepare(doc.as_bytes(), &opts, &lim());
+        slowest = slowest.max(start.elapsed());
+    }
+    assert!(slowest < Duration::from_secs(5), "slowest {slowest:?}");
+}

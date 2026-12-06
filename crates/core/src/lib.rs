@@ -3,6 +3,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 mod color;
+mod css;
 mod error;
 mod format;
 mod options;

@@ -14,6 +14,7 @@ Công cụ chuyển đổi ảnh miễn phí chạy ngay trong trình duyệt: l
 - ICO xuất ra tối đa 256x256.
 - AVIF xuất ra tối đa 16 megapixel (mã hoá chậm); ảnh lớn hơn cần thu nhỏ trước.
 - Đầu vào SVG tối đa 2 MiB; SVG quá phức tạp bị từ chối, và các lần vẽ quá nặng sẽ bị bộ giám sát (watchdog) của ứng dụng ngắt.
+- Bảng `<style>` trong SVG chỉ được dùng một tập con CSS đơn giản (bộ chọn theo thẻ, class, id, thuộc tính, các pseudo-class kiểu `:first-child`, tối đa 3 tổ hợp, chỉ `@import` và `@font-face`); `@media`, `@keyframes` và mọi thứ khác bị từ chối thay vì bỏ qua. Thuộc tính `style` nội tuyến không bị ảnh hưởng.
 - Đầu vào SVG được vẽ theo chiều rộng yêu cầu (mặc định 1024 px) trên khung tối đa 16 megapixel; tài liệu có bộ lọc, diện tích tô, nét đứt hoặc bảng CSS quá tốn kém để vẽ sẽ bị từ chối.
 
 English version: [README.md](README.md)

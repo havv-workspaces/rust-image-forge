@@ -169,6 +169,25 @@ fn resize_8000x6000_peak() {
     }
 }
 
+/// simplecss clones the declaration list for every selector of a list; the style sheet
+/// must be refused before usvg builds anything.
+#[test]
+fn css_selector_list_clone_is_refused_early() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let svg = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><style>{}*{{{}}}</style><g/></svg>",
+        "*,".repeat(200),
+        "a:b;".repeat(60_000)
+    );
+    let m = measure(svg.as_bytes(), Format::Png);
+    assert_eq!(
+        m.result,
+        Err(ForgeError::Corrupt("svg stylesheet too complex"))
+    );
+    assert!(m.peak < 16 * MIB, "peak {} bytes", m.peak);
+    assert!(m.took < Duration::from_secs(2), "{:?}", m.took);
+}
+
 #[test]
 fn ico_png_iccp_bomb_is_not_inflated_in_convert() {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());

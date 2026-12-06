@@ -14,6 +14,7 @@ Work in progress.
 - ICO output is capped at 256x256.
 - AVIF output is limited to 16 megapixels (encoding is slow); larger images must be resized first.
 - SVG input is limited to 2 MiB; very complex SVGs are refused, and heavy renders are interrupted by the app's watchdog.
+- SVG `<style>` sheets must use a simple subset of CSS (type, class, id and attribute selectors, `:first-child`-style pseudo-classes, at most 3 combinators, `@import` and `@font-face` only); `@media`, `@keyframes` and anything else is refused rather than ignored. Inline `style` attributes are unaffected.
 - SVG input is rasterised at the requested width (default 1024 px) on a canvas of at most 16 megapixels; documents whose filters, painted area, dashes or style sheets would be too expensive to render are refused.
 
 Vietnamese version: [README.vi.md](README.vi.md)
