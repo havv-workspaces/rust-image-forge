@@ -10,3 +10,4 @@ publish = false
 crate-type = ["rlib"]
 
 [dependencies]
+thiserror = "2"
