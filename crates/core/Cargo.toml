@@ -13,3 +13,7 @@ crate-type = ["rlib"]
 thiserror = "2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "tga", "qoi", "pnm"] }
 usvg = { version = "0.45", default-features = false }
+roxmltree = "0.20"
+
+[dev-dependencies]
+flate2 = "1"

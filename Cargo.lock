@@ -169,7 +169,9 @@ dependencies = [
 name = "image-forge-core"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "image",
+ "roxmltree",
  "thiserror",
  "usvg",
 ]

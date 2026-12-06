@@ -4,7 +4,6 @@
 //! bounds-checked (`get`, checked/saturating arithmetic) so malformed input yields an
 //! error, never a panic, and no allocation is proportional to a size the input claims.
 
-use std::fmt::Display;
 use std::io::Cursor;
 
 use crate::{ForgeError, Format};
@@ -36,7 +35,9 @@ pub struct Probe {
 }
 
 const SVG_SNIFF_WINDOW: usize = 1024;
-const MAX_MESSAGE_CHARS: usize = 120;
+const DECODER_MAX_ALLOC: u64 = 16 << 20;
+const SVG_MAX_NODES: u32 = 200_000;
+const SVG_MAX_DEPTH: usize = 128;
 const BMFF_MAX_DEPTH: u8 = 6;
 const BMFF_MAX_BOXES: u32 = 4096;
 const AVIF_MAX_COMPAT_BRANDS: usize = 32;
@@ -118,17 +119,10 @@ fn is_svg(bytes: &[u8]) -> bool {
     trimmed.first() == Some(&b'<') && window.windows(4).any(|w| w == b"<svg")
 }
 
-/// Truncate decoder text so it is short and printable (never echoes raw input).
-fn short(msg: impl Display) -> String {
-    msg.to_string()
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(MAX_MESSAGE_CHARS)
-        .collect()
-}
-
-fn corrupt(msg: impl Display) -> ForgeError {
-    ForgeError::Corrupt(short(msg))
+/// Corrupt error with a FIXED message. Decoder-provided text is never forwarded, because
+/// it can echo input content (entity names, header lines) which must not leak.
+fn corrupt(msg: &'static str) -> ForgeError {
+    ForgeError::Corrupt(msg.to_string())
 }
 
 /// Validate size limits and read dimensions from the header without decoding pixels.
@@ -194,9 +188,95 @@ fn header_dims(bytes: &[u8], format: Format) -> Result<(u32, u32), ForgeError> {
             });
         }
     };
-    image::ImageReader::with_format(Cursor::new(bytes), fmt)
-        .into_dimensions()
-        .map_err(corrupt)
+    // Small allocation budget: the PNG decoder inflates `iCCP` during header read, bounded
+    // by this limit (the default is 512 MiB). Later decode tasks must set limits too.
+    let mut reader = image::ImageReader::with_format(Cursor::new(bytes), fmt);
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(DECODER_MAX_ALLOC);
+    reader.limits(limits);
+    reader.into_dimensions().map_err(|e| match e {
+        image::ImageError::Limits(_) => corrupt(match format {
+            Format::Png => "png exceeds decoder limits",
+            Format::Jpeg => "jpeg exceeds decoder limits",
+            _ => "image exceeds decoder limits",
+        }),
+        _ => corrupt(match format {
+            Format::Png => "png header invalid",
+            Format::Jpeg => "jpeg header invalid",
+            Format::Gif => "gif header invalid",
+            Format::WebP => "webp header invalid",
+            Format::Bmp => "bmp header invalid",
+            Format::Ico => "ico header invalid",
+            Format::Tiff => "tiff header invalid",
+            Format::Tga => "tga header invalid",
+            Format::Qoi => "qoi header invalid",
+            Format::Pnm => "pnm header invalid",
+            _ => "image header invalid",
+        }),
+    })
+}
+
+/// Skip past `end` starting at `from`; `None` when absent (input ends).
+fn skip_to(b: &[u8], from: usize, end: &[u8]) -> Option<usize> {
+    let rest = b.get(from..)?;
+    let at = rest.windows(end.len()).position(|w| w == end)?;
+    from.checked_add(at)?.checked_add(end.len())
+}
+
+/// Index just past the `>` closing a start tag (quote-aware), and whether it self-closes.
+fn skip_tag(b: &[u8], mut i: usize) -> Option<(usize, bool)> {
+    let mut quote: Option<u8> = None;
+    while let Some(&c) = b.get(i) {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, b'"' | b'\'') => quote = Some(c),
+            (None, b'>') => {
+                let selfclose = i.checked_sub(1).and_then(|j| b.get(j)) == Some(&b'/');
+                return Some((i + 1, selfclose));
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Linear, non-recursive scan of element nesting depth. Stops (returns `false`) at the
+/// first construct it cannot follow; the real parser then reports the error.
+fn svg_too_deep(b: &[u8]) -> bool {
+    let (mut i, mut depth) = (0usize, 0usize);
+    while let Some(off) = b.get(i..).and_then(|r| r.iter().position(|&c| c == b'<')) {
+        let lt = i + off;
+        let rest = b.get(lt..).unwrap_or_default();
+        let next = if rest.starts_with(b"<!--") {
+            skip_to(b, lt + 4, b"-->")
+        } else if rest.starts_with(b"<![CDATA[") {
+            skip_to(b, lt + 9, b"]]>")
+        } else if rest.starts_with(b"<?") {
+            skip_to(b, lt + 2, b"?>")
+        } else if rest.starts_with(b"<!") {
+            skip_to(b, lt + 2, b">")
+        } else if rest.starts_with(b"</") {
+            depth = depth.saturating_sub(1);
+            skip_to(b, lt + 2, b">")
+        } else {
+            skip_tag(b, lt + 1).map(|(n, selfclose)| {
+                if !selfclose {
+                    depth += 1;
+                }
+                n
+            })
+        };
+        if depth > SVG_MAX_DEPTH {
+            return true;
+        }
+        match next {
+            Some(n) => i = n,
+            None => return false,
+        }
+    }
+    false
 }
 
 fn svg_dims(bytes: &[u8]) -> Result<(u32, u32), ForgeError> {
@@ -208,7 +288,42 @@ fn svg_dims(bytes: &[u8]) -> Result<(u32, u32), ForgeError> {
         },
         ..usvg::Options::default()
     };
-    let tree = usvg::Tree::from_data(bytes, &opt).map_err(corrupt)?;
+    let text = std::str::from_utf8(bytes).map_err(|_| corrupt("svg is not utf-8"))?;
+    // roxmltree's own parser recurses per nesting level, so the depth must be bounded by a
+    // lexical scan BEFORE parsing.
+    if svg_too_deep(bytes) {
+        return Err(corrupt("svg too deeply nested"));
+    }
+    // DTDs (entities) are refused outright: roxmltree bounds nesting but not the total
+    // expansion, so an entity bomb would burn unbounded time and memory.
+    let doc = roxmltree::Document::parse_with_options(
+        text,
+        roxmltree::ParsingOptions {
+            allow_dtd: false,
+            nodes_limit: SVG_MAX_NODES,
+        },
+    )
+    .map_err(|e| match e {
+        roxmltree::Error::NodesLimitReached => corrupt("svg too complex"),
+        _ => corrupt("svg parse failed"),
+    })?;
+    // usvg recurses over the tree; bound the depth first, without recursing ourselves.
+    let mut stack = vec![(doc.root(), 0usize)];
+    while let Some((node, depth)) = stack.pop() {
+        if depth > SVG_MAX_DEPTH {
+            return Err(corrupt("svg too deeply nested"));
+        }
+        stack.extend(
+            node.children()
+                .filter(|c| c.is_element())
+                .map(|c| (c, depth + 1)),
+        );
+    }
+    let tree = usvg::Tree::from_xmltree(&doc, &opt).map_err(|e| match e {
+        usvg::Error::InvalidSize => corrupt("svg has no usable size"),
+        usvg::Error::ElementsLimitReached => corrupt("svg too complex"),
+        _ => corrupt("svg parse failed"),
+    })?;
     let size = tree.size();
     let (w, h) = (size.width(), size.height());
     if !(w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0) {
