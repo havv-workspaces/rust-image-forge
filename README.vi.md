@@ -4,4 +4,13 @@ Công cụ chuyển đổi ảnh miễn phí chạy ngay trong trình duyệt: l
 
 Đang trong quá trình phát triển.
 
+## Giới hạn đã biết (core)
+
+- Metadata (EXIF, XMP, GPS, ICC) luôn bị loại bỏ; hướng xoay EXIF được áp vào điểm ảnh trước đó.
+- Hồ sơ màu ICC dạng RGB được chuyển sang sRGB bằng `qcms`. Hồ sơ ICC v4 dạng LUT, CMYK, ảnh xám (và hồ sơ lớn hơn 1 MiB) bị bỏ qua, nên các ảnh đó được coi là sRGB.
+- GIF / PNG / WebP động: chỉ chuyển khung hình đầu tiên.
+- Đầu vào SVG: không vẽ `<text>` (không kèm phông chữ), không bao giờ tải ảnh ngoài hoặc ảnh nhúng (`<image>`). Tài liệu có thực thể DTD, lồng quá sâu, tham chiếu vòng hoặc mở rộng `<use>`/marker quá lớn sẽ bị từ chối.
+- Không nhận diện được tệp TGA thiếu phần chân v2 (TGA không có byte nhận dạng); TGA xuất ra luôn có phần chân này.
+- ICO xuất ra tối đa 256x256.
+
 English version: [README.md](README.md)

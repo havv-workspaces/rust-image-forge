@@ -73,7 +73,7 @@ fn svg_with_dtd_internal_subset_is_corrupt() {
     let s = br#"<?xml version="1.0"?><!DOCTYPE svg [<!ENTITY a "b">]><svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#;
     assert_eq!(
         probe(s, &lim()),
-        Err(ForgeError::Corrupt("svg DTD not supported".into()))
+        Err(ForgeError::Corrupt("svg DTD not supported"))
     );
 }
 
@@ -117,7 +117,7 @@ fn svg_missing_size_is_corrupt() {
     let s = br#"<svg xmlns="http://www.w3.org/2000/svg"><rect width="5" height="5"/></svg>"#;
     assert_eq!(
         probe(s, &lim()),
-        Err(ForgeError::Corrupt("svg has no size".into()))
+        Err(ForgeError::Corrupt("svg has no size"))
     );
 }
 
@@ -128,7 +128,7 @@ fn svg_root_tag_too_large_is_corrupt() {
     s.push_str("\" width=\"1\" height=\"1\"/>");
     assert_eq!(
         probe(s.as_bytes(), &lim()),
-        Err(ForgeError::Corrupt("svg root tag too large".into()))
+        Err(ForgeError::Corrupt("svg root tag too large"))
     );
 }
 
@@ -150,7 +150,7 @@ fn svg_entity_bomb_still_corrupt_fast() {
 #[test]
 fn svg_non_utf8_is_corrupt() {
     let r = probe(b"<svg width=\"1\" height=\"1\" a=\"\xFF\"/>", &lim());
-    assert_eq!(r, Err(ForgeError::Corrupt("svg is not utf-8".into())));
+    assert_eq!(r, Err(ForgeError::Corrupt("svg is not utf-8")));
 }
 
 fn svg(attrs: &str) -> Vec<u8> {
@@ -189,7 +189,7 @@ fn svg_no_viewbox_one_side_is_corrupt() {
     ] {
         assert_eq!(
             probe(&svg(a), &lim()),
-            Err(ForgeError::Corrupt("svg has no size".into())),
+            Err(ForgeError::Corrupt("svg has no size")),
             "{a}"
         );
     }
@@ -205,7 +205,7 @@ fn svg_zero_or_negative_size_is_corrupt() {
     ] {
         assert_eq!(
             probe(&svg(a), &lim()),
-            Err(ForgeError::Corrupt("svg has no size".into())),
+            Err(ForgeError::Corrupt("svg has no size")),
             "{a}"
         );
     }
@@ -222,7 +222,7 @@ fn svg_viewbox_is_checked_in_f32_like_usvg() {
     ] {
         assert_eq!(
             probe(&svg(a), &lim()),
-            Err(ForgeError::Corrupt("svg has no size".into())),
+            Err(ForgeError::Corrupt("svg has no size")),
             "{a}"
         );
     }

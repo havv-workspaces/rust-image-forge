@@ -11,10 +11,12 @@ pub enum ForgeError {
     UnknownFormat,
     #[error("{} is not supported for {}", .format.name(), if *.write { "writing" } else { "reading" })]
     Unsupported { format: Format, write: bool },
+    /// Fixed message only: decoder text is never forwarded (it can echo input content).
     #[error("corrupt image: {0}")]
-    Corrupt(String),
+    Corrupt(&'static str),
+    /// Fixed message only: encoder text is never forwarded.
     #[error("encoding failed: {0}")]
-    Encode(String),
+    Encode(&'static str),
 }
 
 impl ForgeError {

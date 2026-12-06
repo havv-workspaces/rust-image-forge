@@ -99,7 +99,16 @@ pub fn png_with_header_dims(w: u32, h: u32) -> Vec<u8> {
     out
 }
 
-/// 1x1 PNG whose zlib-compressed `iCCP` chunk inflates to `inflated_len` zero bytes.
+fn zlib(data: &[u8]) -> Vec<u8> {
+    use flate2::{Compression, write::ZlibEncoder};
+    use std::io::Write;
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::best());
+    enc.write_all(data).unwrap();
+    enc.finish().unwrap()
+}
+
+/// 1x1 RGB PNG (pixel 10,20,30) whose zlib-compressed `iCCP` chunk inflates to
+/// `inflated_len` zero bytes. The IDAT is valid, so the image itself decodes.
 pub fn png_with_big_iccp(inflated_len: usize) -> Vec<u8> {
     use flate2::{Compression, write::ZlibEncoder};
     use std::io::Write;
@@ -116,13 +125,155 @@ pub fn png_with_big_iccp(inflated_len: usize) -> Vec<u8> {
     let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
     chunk(&mut out, b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0]);
     chunk(&mut out, b"iCCP", &iccp);
-    chunk(
-        &mut out,
-        b"IDAT",
-        &[0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01],
-    );
+    chunk(&mut out, b"IDAT", &zlib(&[0, 10, 20, 30]));
     chunk(&mut out, b"IEND", &[]);
     out
+}
+
+/// RGB8 PNG filled with `rgb`, carrying `profile` in an `iCCP` chunk.
+pub fn png_with_iccp(w: u32, h: u32, rgb: [u8; 3], profile: &[u8]) -> Vec<u8> {
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&w.to_be_bytes());
+    ihdr.extend_from_slice(&h.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    let row: Vec<u8> = std::iter::once(0).chain((0..w).flat_map(|_| rgb)).collect();
+    let raw = row.repeat(h as usize);
+    let mut iccp = b"P3\0\0".to_vec();
+    iccp.extend_from_slice(&zlib(profile));
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    chunk(&mut out, b"IHDR", &ihdr);
+    chunk(&mut out, b"iCCP", &iccp);
+    chunk(&mut out, b"IDAT", &zlib(&raw));
+    chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+/// PNG with a `tEXt` chunk carrying `text` and a corrupt IDAT.
+pub fn png_with_text_and_bad_idat(text: &str) -> Vec<u8> {
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    chunk(&mut out, b"IHDR", &[0, 0, 0, 4, 0, 0, 0, 4, 8, 2, 0, 0, 0]);
+    let mut t = b"Comment\0".to_vec();
+    t.extend_from_slice(text.as_bytes());
+    chunk(&mut out, b"tEXt", &t);
+    let mut idat = vec![0x78, 0x9C];
+    idat.extend_from_slice(text.as_bytes());
+    chunk(&mut out, b"IDAT", &idat);
+    chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+/// Small JPEG whose SOF0 segment is patched to claim `w`x`h`.
+pub fn jpeg_with_sof_dims(w: u16, h: u16) -> Vec<u8> {
+    let mut out = jpeg(16, 16, 80);
+    let at = out
+        .windows(2)
+        .position(|m| m == [0xFF, 0xC0])
+        .expect("baseline SOF0");
+    out[at + 5..at + 7].copy_from_slice(&h.to_be_bytes());
+    out[at + 7..at + 9].copy_from_slice(&w.to_be_bytes());
+    out
+}
+
+/// Horizontal RGBA gradient (opaque) as raw pixels.
+pub fn gradient(w: u32, h: u32) -> RgbaImage {
+    RgbaImage::from_fn(w, h, |x, y| {
+        image::Rgba([
+            (x * 255 / w.max(1)) as u8,
+            (y * 255 / h.max(1)) as u8,
+            90,
+            255,
+        ])
+    })
+}
+
+/// PNG-encoded RGBA image.
+pub fn png_of(img: &RgbaImage) -> Vec<u8> {
+    let mut out = Vec::new();
+    PngEncoder::new(&mut out)
+        .write_image(
+            img.as_raw(),
+            img.width(),
+            img.height(),
+            ExtendedColorType::Rgba8,
+        )
+        .unwrap();
+    out
+}
+
+/// Minimal ICC v2 RGB display profile with the given D50 colorants and a gamma curve.
+pub fn icc_profile(colorants: [[f64; 3]; 3], gamma: f64) -> Vec<u8> {
+    fn s15(v: f64) -> [u8; 4] {
+        ((v * 65536.0).round() as i32).to_be_bytes()
+    }
+    fn xyz(v: [f64; 3]) -> Vec<u8> {
+        let mut t = b"XYZ \0\0\0\0".to_vec();
+        for c in v {
+            t.extend_from_slice(&s15(c));
+        }
+        t
+    }
+    let mut curv = b"curv\0\0\0\0".to_vec();
+    curv.extend_from_slice(&1u32.to_be_bytes());
+    curv.extend_from_slice(&((gamma * 256.0).round() as u16).to_be_bytes());
+    curv.extend_from_slice(&[0, 0]); // pad to 4
+    let tags: Vec<(&[u8; 4], Vec<u8>)> = vec![
+        (b"rXYZ", xyz(colorants[0])),
+        (b"gXYZ", xyz(colorants[1])),
+        (b"bXYZ", xyz(colorants[2])),
+        (b"wtpt", xyz([0.9642, 1.0, 0.8249])),
+        (b"rTRC", curv.clone()),
+        (b"gTRC", curv.clone()),
+        (b"bTRC", curv),
+    ];
+    let table_len = 4 + 12 * tags.len();
+    let mut offset = 128 + table_len;
+    let mut table = (tags.len() as u32).to_be_bytes().to_vec();
+    let mut data = Vec::new();
+    for (sig, body) in &tags {
+        table.extend_from_slice(*sig);
+        table.extend_from_slice(&(offset as u32).to_be_bytes());
+        table.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        data.extend_from_slice(body);
+        offset += body.len();
+    }
+    let total = 128 + table.len() + data.len();
+    let mut h = vec![0u8; 128];
+    h[0..4].copy_from_slice(&(total as u32).to_be_bytes());
+    h[8..12].copy_from_slice(&[2, 0x10, 0, 0]);
+    h[12..16].copy_from_slice(b"mntr");
+    h[16..20].copy_from_slice(b"RGB ");
+    h[20..24].copy_from_slice(b"XYZ ");
+    h[36..40].copy_from_slice(b"acsp");
+    for (i, c) in [0.9642, 1.0, 0.8249].into_iter().enumerate() {
+        h[68 + i * 4..72 + i * 4].copy_from_slice(&s15(c));
+    }
+    h.extend_from_slice(&table);
+    h.extend_from_slice(&data);
+    h
+}
+
+/// Display P3 colorants adapted to D50 (as in common Display P3 profiles).
+pub const P3_D50: [[f64; 3]; 3] = [
+    [0.515102, 0.241196, -0.001053],
+    [0.291965, 0.692245, 0.041885],
+    [0.157153, 0.066561, 0.784073],
+];
+
+/// ICO with one 32bpp BMP entry: `w`x`h` pixels of `bgra`, AND mask bit set for (0,0).
+pub fn ico_bmp32(w: u32, h: u32, bgra: [u8; 4]) -> Vec<u8> {
+    let mut data = bmp_info_header(w as i32, (h * 2) as i32);
+    for _ in 0..w * h {
+        data.extend_from_slice(&bgra);
+    }
+    let mask_stride = w.div_ceil(32) * 4;
+    for row in 0..h {
+        let mut line = vec![0u8; mask_stride as usize];
+        if row == h - 1 {
+            line[0] = 0x80; // bottom-up: last stored row is the top row
+        }
+        data.extend_from_slice(&line);
+    }
+    ico_dir(&[(w as u8, h as u8, data)])
 }
 
 /// PNG with an `acTL` chunk before IDAT (animated PNG header only).

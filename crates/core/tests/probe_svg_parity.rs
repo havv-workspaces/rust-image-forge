@@ -143,7 +143,7 @@ fn probe_never_undersizes_versus_usvg() {
         assert!(
             matches!(
                 &r,
-                Err(ForgeError::Corrupt(m)) if m == "svg has no size" || m == "svg size out of range"
+                Err(ForgeError::Corrupt(m)) if *m == "svg has no size" || *m == "svg size out of range"
             ),
             "{attrs}: {r:?}"
         );

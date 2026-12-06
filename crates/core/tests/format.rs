@@ -47,8 +47,8 @@ fn error_codes_are_stable() {
         .code(),
         "unsupported"
     );
-    assert_eq!(ForgeError::Corrupt("x".into()).code(), "corrupt");
-    assert_eq!(ForgeError::Encode("x".into()).code(), "encode_failed");
+    assert_eq!(ForgeError::Corrupt("x").code(), "corrupt");
+    assert_eq!(ForgeError::Encode("x").code(), "encode_failed");
 }
 
 #[test]

@@ -11,11 +11,15 @@ crate-type = ["rlib"]
 
 [dependencies]
 thiserror = "2"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "tga", "qoi", "pnm"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "tga", "qoi", "pnm", "avif"] }
 roxmltree = "0.20"
 svgtypes = { version = "0.15", default-features = false }
+qcms = { version = "0.3", default-features = false }
+resvg = { version = "=0.45.1", default-features = false }
+serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
 flate2 = "1"
-# Differential tests only (probe vs usvg size rules); never a normal dependency.
+serde_json = "1"
+# Differential tests (probe vs usvg size rules); same version resvg uses.
 usvg = { version = "=0.45.1", default-features = false }

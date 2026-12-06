@@ -407,7 +407,7 @@ fn ico_bmp_inner_header_bigger_than_directory_is_caught() {
 fn ico_with_300_entries_is_corrupt() {
     assert_eq!(
         probe(&fixtures::ico_with_entries(300), &lim()),
-        Err(ForgeError::Corrupt("ico has too many entries".into()))
+        Err(ForgeError::Corrupt("ico has too many entries"))
     );
     assert!(probe(&fixtures::ico_with_entries(256), &lim()).is_ok());
 }

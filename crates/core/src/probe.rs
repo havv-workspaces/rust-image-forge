@@ -43,12 +43,12 @@ const BMFF_MAX_DEPTH: u8 = 6;
 const BMFF_MAX_BOXES: u32 = 4096;
 const AVIF_MAX_COMPAT_BRANDS: usize = 32;
 
-fn be32(b: &[u8], o: usize) -> Option<u32> {
+pub(crate) fn be32(b: &[u8], o: usize) -> Option<u32> {
     let end = o.checked_add(4)?;
     Some(u32::from_be_bytes(b.get(o..end)?.try_into().ok()?))
 }
 
-fn le32(b: &[u8], o: usize) -> Option<u32> {
+pub(crate) fn le32(b: &[u8], o: usize) -> Option<u32> {
     let end = o.checked_add(4)?;
     Some(u32::from_le_bytes(b.get(o..end)?.try_into().ok()?))
 }
@@ -122,8 +122,8 @@ fn is_svg(bytes: &[u8]) -> bool {
 
 /// Corrupt error with a FIXED message. Decoder-provided text is never forwarded, because
 /// it can echo input content (entity names, header lines) which must not leak.
-fn corrupt(msg: &'static str) -> ForgeError {
-    ForgeError::Corrupt(msg.to_string())
+pub(crate) fn corrupt(msg: &'static str) -> ForgeError {
+    ForgeError::Corrupt(msg)
 }
 
 /// Validate size limits and read dimensions from the header without decoding pixels.
@@ -175,7 +175,7 @@ pub fn probe(bytes: &[u8], limits: &Limits) -> Result<Probe, ForgeError> {
     })
 }
 
-fn png_ihdr_dims(b: &[u8]) -> Option<(u32, u32)> {
+pub(crate) fn png_ihdr_dims(b: &[u8]) -> Option<(u32, u32)> {
     if b.get(12..16)? != b"IHDR" {
         return None;
     }
@@ -228,14 +228,14 @@ fn header_dims(bytes: &[u8], format: Format) -> Result<(u32, u32), ForgeError> {
 }
 
 /// Skip past `end` starting at `from`; `None` when absent (input ends).
-fn skip_to(b: &[u8], from: usize, end: &[u8]) -> Option<usize> {
+pub(crate) fn skip_to(b: &[u8], from: usize, end: &[u8]) -> Option<usize> {
     let rest = b.get(from..)?;
     let at = rest.windows(end.len()).position(|w| w == end)?;
     from.checked_add(at)?.checked_add(end.len())
 }
 
 /// Index just past the `>` closing a start tag (quote-aware), and whether it self-closes.
-fn skip_tag(b: &[u8], mut i: usize) -> Option<(usize, bool)> {
+pub(crate) fn skip_tag(b: &[u8], mut i: usize) -> Option<(usize, bool)> {
     let mut quote: Option<u8> = None;
     while let Some(&c) = b.get(i) {
         match (quote, c) {
@@ -254,7 +254,7 @@ fn skip_tag(b: &[u8], mut i: usize) -> Option<(usize, bool)> {
 }
 
 /// Skip a `<!DOCTYPE ...>` that has no internal subset; `[` (outside quotes) is refused.
-fn skip_doctype(b: &[u8], mut i: usize) -> Result<usize, ForgeError> {
+pub(crate) fn skip_doctype(b: &[u8], mut i: usize) -> Result<usize, ForgeError> {
     let mut quote: Option<u8> = None;
     while let Some(&c) = b.get(i) {
         match (quote, c) {
@@ -433,7 +433,7 @@ fn svg_dims(bytes: &[u8]) -> Result<(u32, u32), ForgeError> {
     Ok((svg_to_u32(w)?, svg_to_u32(h)?))
 }
 
-fn le16(b: &[u8], o: usize) -> Option<u16> {
+pub(crate) fn le16(b: &[u8], o: usize) -> Option<u16> {
     Some(u16::from_le_bytes(
         b.get(o..o.checked_add(2)?)?.try_into().ok()?,
     ))
@@ -466,11 +466,20 @@ fn ico_bmp_entry_dims(entry: &[u8], data: &[u8]) -> Result<(u32, u32), ForgeErro
     Ok((dir(entry.first()).max(hw), dir(entry.get(1)).max(hh)))
 }
 
-/// ICO size from the directory (largest entry by effective area, so the pixel limit also
-/// covers any entry hidden behind a small one). PNG entries are read from their IHDR and
-/// BMP entries from their own header; the `image` ICO decoder is never used here because
+/// The ICO entry a converter decodes: the largest by effective area (the same entry the
+/// probe's pixel limit is based on).
+pub(crate) struct IcoPick<'a> {
+    pub dims: (u32, u32),
+    /// Entry bytes from its offset, cut at its directory length (or the file end).
+    pub data: &'a [u8],
+    pub is_png: bool,
+}
+
+/// Parse the ICO directory by hand (largest entry by effective area, so the pixel limit
+/// also covers any entry hidden behind a small one). PNG entries are read from their IHDR
+/// and BMP entries from their own header; the `image` ICO decoder is never used because
 /// it builds the inner PNG decoder with no allocation limits.
-fn ico_dims(b: &[u8]) -> Result<(u32, u32), ForgeError> {
+pub(crate) fn ico_select(b: &[u8]) -> Result<IcoPick<'_>, ForgeError> {
     let count = usize::from(le16(b, 4).ok_or_else(|| corrupt("ico directory truncated"))?);
     if count == 0 {
         return Err(corrupt("ico has no images"));
@@ -478,7 +487,8 @@ fn ico_dims(b: &[u8]) -> Result<(u32, u32), ForgeError> {
     if count > ICO_MAX_ENTRIES {
         return Err(corrupt("ico has too many entries"));
     }
-    let mut best: Option<(u32, u32)> = None;
+    let area = |d: (u32, u32)| u64::from(d.0) * u64::from(d.1);
+    let mut best: Option<IcoPick<'_>> = None;
     for i in 0..count {
         let entry = i
             .checked_mul(16)
@@ -489,17 +499,23 @@ fn ico_dims(b: &[u8]) -> Result<(u32, u32), ForgeError> {
         let data = offset
             .and_then(|o| b.get(o..))
             .ok_or_else(|| corrupt("ico entry out of range"))?;
-        let dims = if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let len = le32(entry, 8).and_then(|n| usize::try_from(n).ok());
+        let data = len.and_then(|n| data.get(..n)).unwrap_or(data);
+        let is_png = data.starts_with(b"\x89PNG\r\n\x1a\n");
+        let dims = if is_png {
             png_ihdr_dims(data).ok_or_else(|| corrupt("ico png invalid"))?
         } else {
             ico_bmp_entry_dims(entry, data)?
         };
-        let area = |d: (u32, u32)| u64::from(d.0) * u64::from(d.1);
-        if best.is_none_or(|b| area(dims) > area(b)) {
-            best = Some(dims);
+        if best.as_ref().is_none_or(|p| area(dims) > area(p.dims)) {
+            best = Some(IcoPick { dims, data, is_png });
         }
     }
     best.ok_or_else(|| corrupt("ico has no images"))
+}
+
+fn ico_dims(b: &[u8]) -> Result<(u32, u32), ForgeError> {
+    ico_select(b).map(|p| p.dims)
 }
 
 // ---- AVIF (ISOBMFF `ispe`) ----
