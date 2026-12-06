@@ -1234,14 +1234,36 @@ fn svg_css_quote_desync_is_refused() {
             "comment in selector",
             "nope /**/ * /**/ * /**/ * /**/ *{fill:red}".to_string(),
         ),
-        ("media", format!("@media screen {{ {hostile} }}")),
-        (
-            "media print",
-            "@media print { .noprint { display: none } }".to_string(),
-        ),
         (
             "keyframes",
             "@keyframes k { from { opacity: 0 } }".to_string(),
+        ),
+        (
+            "supports",
+            "@supports (fill: red) { .a { fill: red } }".to_string(),
+        ),
+        ("charset", "@charset \"utf-8\";".to_string()),
+        (
+            "media quote",
+            "@media screen { .a { font-family: \"x\" } }".to_string(),
+        ),
+        (
+            "media unbalanced",
+            "@media screen { .a { fill: red }".to_string(),
+        ),
+        (
+            "media semicolon prelude",
+            "@media screen; .a { fill: red }".to_string(),
+        ),
+        (
+            "media too deep",
+            "@media a { b { c { d { e { } } } } }".to_string(),
+        ),
+        (
+            // raw brace counting (like simplecss) ends the block inside the comment,
+            // and what follows is not valid CSS
+            "media brace in comment",
+            "@media a { /* } */ .x{fill:red} }".to_string(),
         ),
         ("tilde", "a ~ b{fill:red}".to_string()),
         (
@@ -1542,4 +1564,45 @@ fn svg_css_mutations_never_hang_or_panic() {
         slowest = slowest.max(start.elapsed());
     }
     assert!(slowest < Duration::from_secs(5), "slowest {slowest:?}");
+}
+
+/// `@media` blocks are skipped exactly like simplecss skips them (raw brace counting from
+/// the `{` after the prelude to the matching `}`), so their rules are never applied.
+#[test]
+fn svg_css_media_blocks_are_skipped_like_simplecss() {
+    // the Inkscape export's `@media print` line now renders
+    let export = INKSCAPE.replace(
+        "g rect { stroke: none }",
+        "g rect { stroke: none }
+      @media print { .noprint { display: none } }",
+    );
+    assert!(export.contains("@media print"));
+    let img = svg_renders("inkscape with @media", export, Options::default());
+    assert_eq!(img.get_pixel(30, 650).0, [0, 0, 255, 255]);
+    // a hostile rule inside @media costs nothing and is not applied
+    let hostile = css_deep(
+        "@media screen { nope * * * * * *{fill:red} rect{fill:#00ff00} }",
+        120,
+    );
+    let start = Instant::now();
+    let img = prepare(hostile.as_bytes(), &Options::default(), &lim()).unwrap();
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        start.elapsed()
+    );
+    let plain = prepare(css_deep("", 120).as_bytes(), &Options::default(), &lim()).unwrap();
+    assert_eq!(
+        img.as_raw(),
+        plain.as_raw(),
+        "rules inside @media must not apply"
+    );
+    assert_eq!(img.get_pixel(5, 5).0, [0, 0, 0, 255]);
+    // nesting up to 4 levels; braces inside comments are counted raw, like simplecss
+    let nested = css_deep(
+        "@media a { b { c { d { } } } /* { } */ } rect{fill:#00ff00}",
+        3,
+    );
+    let img = prepare(nested.as_bytes(), &Options::default(), &lim()).unwrap();
+    assert_eq!(img.get_pixel(5, 5).0, [0, 255, 0, 255]);
 }

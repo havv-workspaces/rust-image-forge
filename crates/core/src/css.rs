@@ -7,12 +7,18 @@
 //! rule. So this module ACCEPTS ONLY a small, unambiguous subset and refuses everything
 //! else with `Corrupt("svg stylesheet too complex")`; nothing is ever skipped silently.
 //!
+//! `@media` and `@font-face` bodies are skipped exactly the way simplecss skips at-rules
+//! (raw brace counting), so they cost nothing at match time; they still count toward the
+//! 256 KiB sheet cap enforced by the caller.
+//!
 //! Accepted grammar (ASCII only, no backslash anywhere, no `<`, no NUL):
 //!
 //! ```text
 //! sheet       := (ws | comment | rule | import | font-face)*
 //! import      := '@import' [^{};]* ';'
 //! font-face   := '@font-face' ws* '{' [^{}]* '}'           (body skipped, as simplecss does)
+//! media       := '@media' [^;{}"']* '{' body '}'            (body skipped, as simplecss does:
+//!                body has no quotes, braces balance, nesting <= 4; its rules never apply)
 //! rule        := selector (',' selector)* '{' declarations '}'
 //! selector    := compound (combinator compound)*           combinator: ws | '>' | '+'
 //! compound    := simple+   (no whitespace inside)
@@ -51,6 +57,8 @@ const MAX_CLONED_DECLARATIONS: u64 = 100_000;
 /// shorthands; weighted declarations x matched elements.
 const MAX_DECLARATION_APPLICATIONS: u64 = 10_000_000;
 const MAX_QUOTED: usize = 1024;
+/// Brace nesting inside a skipped `@media` block (the block itself is level 1).
+const MAX_MEDIA_DEPTH: u32 = 4;
 /// Shorthands usvg expands into many attributes.
 const SHORTHAND_WEIGHT: u64 = 14;
 
@@ -260,6 +268,45 @@ impl P<'_> {
         })
     }
 
+    /// Skip a `@media` block exactly as simplecss 0.2.2 does: `consume_at_rule` skips the
+    /// prelude to the first `;` or `{` (lib.rs:300), then `consume_block` /
+    /// `consume_until_block_end` (lib.rs:352-382) count raw `{`/`}` bytes, ignoring
+    /// comments and strings, up to the matching `}`, which is consumed. simplecss never
+    /// applies rules inside it. Accepted only when the prelude reaches `{` (no `;`, `}` or
+    /// quote before it), the body has no quotes (so raw counting cannot disagree with any
+    /// string-aware reading), nesting stays within `MAX_MEDIA_DEPTH`, and braces balance.
+    fn media(&mut self) -> Result<(), ForgeError> {
+        loop {
+            match self.peek() {
+                Some(b'{') => break,
+                Some(b';' | b'}' | b'"' | b'\'') | None => return Err(too()),
+                _ => self.i += 1,
+            }
+        }
+        self.i += 1;
+        let mut depth = 1u32;
+        loop {
+            match self.peek() {
+                Some(b'{') => {
+                    depth += 1;
+                    if depth > MAX_MEDIA_DEPTH {
+                        return Err(too());
+                    }
+                }
+                Some(b'}') => {
+                    depth -= 1;
+                    if depth == 0 {
+                        self.i += 1;
+                        return Ok(());
+                    }
+                }
+                Some(b'"' | b'\'') | None => return Err(too()),
+                _ => {}
+            }
+            self.i += 1;
+        }
+    }
+
     /// Declarations up to and including the closing `}`; returns (count, weighted).
     fn declarations(&mut self) -> Result<(u64, u64), ForgeError> {
         let (mut count, mut weighted) = (0u64, 0u64);
@@ -368,6 +415,8 @@ pub(crate) fn scan(text: &str, st: &mut CssStats) -> Result<(), ForgeError> {
                     }
                 }
                 p.i += 1;
+            } else if kw.eq_ignore_ascii_case(b"media") {
+                p.media()?;
             } else {
                 return Err(too());
             }
