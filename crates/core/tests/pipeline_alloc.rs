@@ -270,3 +270,60 @@ fn css_value_desync_reproducers_are_refused_with_small_peak() {
         assert!(best < Duration::from_millis(50), "{name}: {best:?}");
     }
 }
+
+/// `<use>` copies are counted before usvg runs: refused with a small peak.
+#[test]
+fn css_use_amplification_is_refused_with_small_peak() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for (name, svg) in fixtures::use_amplification_reproducers() {
+        let mut best = Duration::MAX;
+        for _ in 0..3 {
+            let m = measure(svg.as_bytes(), Format::Png);
+            assert_eq!(
+                m.result,
+                Err(ForgeError::Corrupt("svg stylesheet too complex")),
+                "{name}"
+            );
+            assert!(m.peak < 16 * MIB, "{name}: peak {} bytes", m.peak);
+            best = best.min(m.took);
+        }
+        assert!(best < Duration::from_millis(50), "{name}: {best:?}");
+    }
+}
+
+/// Attributes usvg keeps for style-sheet declarations stay within the memory budget:
+/// over the cap is refused before usvg (peak < 32 MiB), just under it renders
+/// (peak < 256 MiB).
+#[test]
+fn css_attribute_memory_peak() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let over = fixtures::distinct_attrs_svg(55, 181_768);
+    let m = measure(over.as_bytes(), Format::Png);
+    assert_eq!(
+        m.result,
+        Err(ForgeError::Corrupt("svg stylesheet too complex"))
+    );
+    assert!(m.peak < 32 * MIB, "over: peak {} bytes", m.peak);
+    let under = fixtures::distinct_attrs_svg(55, 44_000);
+    let m = measure(under.as_bytes(), Format::Png);
+    assert!(m.result.is_ok(), "{:?}", m.result.err());
+    assert!(m.peak < 256 * MIB, "under: peak {} bytes", m.peak);
+    eprintln!(
+        "under the cap: peak {:.1} MiB, {:?}",
+        m.peak as f64 / MIB as f64,
+        m.took
+    );
+}
+
+/// Attribute copies through `<use>` and simplecss error-position work are refused before
+/// usvg runs.
+#[test]
+fn attribute_copies_and_error_positions_are_refused_with_small_peak() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for (name, svg, msg) in fixtures::attribute_and_position_reproducers() {
+        let m = measure(svg.as_bytes(), Format::Png);
+        assert_eq!(m.result, Err(ForgeError::Corrupt(msg)), "{name}");
+        assert!(m.peak < 32 * MIB, "{name}: peak {} bytes", m.peak);
+        assert!(m.took < Duration::from_secs(2), "{name}: {:?}", m.took);
+    }
+}

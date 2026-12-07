@@ -1668,7 +1668,7 @@ fn svg_css_byte_level_caps() {
         Options::default(),
         STYLE_TOO,
     );
-    // `font` and `marker` shorthands weigh 14 (usvg expands them)
+    // `font` weighs 14 and `marker` 3 (usvg expands them)
     svg_fast_err(
         "font shorthands",
         doc(format!("*{{{}}}", "font:1px a;".repeat(400)), 2000),
@@ -1677,7 +1677,7 @@ fn svg_css_byte_level_caps() {
     );
     svg_fast_err(
         "marker shorthands",
-        doc(format!("*{{{}}}", "marker:none;".repeat(400)), 2000),
+        doc(format!("*{{{}}}", "marker:none;".repeat(400)), 3000),
         Options::default(),
         STYLE_TOO,
     );
@@ -1861,4 +1861,89 @@ fn svg_css_real_world_sheets_still_render() {
             assert_eq!(img.get_pixel(20, 100).0, px, "{name}");
         }
     }
+}
+
+// ---- fix round 5: `<use>` copies and attribute memory ----
+
+/// usvg parses the linked subtree again for every `<use>` and applies the style sheet to
+/// every copy, so the caps count parsed instances, not XML elements.
+#[test]
+fn svg_css_counts_use_copies() {
+    for (name, src) in fixtures::use_amplification_reproducers() {
+        let mut best = Duration::MAX;
+        for _ in 0..3 {
+            let (r, took) = on_small_stack(src.clone().into_bytes());
+            assert_eq!(r.err(), Some(ForgeError::Corrupt(STYLE_TOO)), "{name}");
+            best = best.min(took);
+        }
+        assert!(best < Duration::from_millis(50), "{name}: {best:?}");
+    }
+    // copies of a deep element backtrack through its XML ancestors: 2 selectors with 3
+    // descendant combinators are fine on a 120-deep chain, not with 900 copies of its leaf
+    let deep = |uses: usize| {
+        format!(
+            "{SVG_H}<style>{}</style>{}<rect id=\"r\" width=\"1\" height=\"1\"/>{}{}</svg>",
+            "nope * * *{fill:red}".repeat(2),
+            "<g>".repeat(120),
+            "</g>".repeat(120),
+            "<use xlink:href=\"#r\"/>".repeat(uses)
+        )
+    };
+    svg_renders("deep, no copies", deep(0), Options::default());
+    svg_fast_err("deep, 900 copies", deep(900), Options::default(), STYLE_TOO);
+    // control: an ordinary sheet with a symbol used 20 times
+    let ok = format!(
+        "{SVG_H}<style>.a{{fill:#00ff00}} .b{{stroke:none}}</style><defs><g id=\"s\"><rect class=\"a b\" width=\"5\" height=\"5\"/></g></defs>{}</svg>",
+        (0..20)
+            .map(|i| format!("<use xlink:href=\"#s\" x=\"{}\"/>", i * 5))
+            .collect::<String>()
+    );
+    let img = svg_renders("symbol x20", ok, Options::default());
+    assert_eq!(img.get_pixel(20, 20).0, [0, 255, 0, 255]);
+}
+
+/// The declaration-application cap follows from a memory budget (about 85 bytes per
+/// attribute usvg keeps): 55 distinct properties on 181k elements are refused, the same
+/// sheet on 44k elements still renders.
+#[test]
+fn svg_css_attribute_memory_is_bounded() {
+    svg_fast_err(
+        "distinct_attrs 55 x 181768",
+        fixtures::distinct_attrs_svg(55, 181_768),
+        Options::default(),
+        STYLE_TOO,
+    );
+    svg_fast_err(
+        "font x 190k",
+        format!(
+            "{SVG_H}<style>*{{font:1px a}}</style>{}</svg>",
+            "<g/>".repeat(190_000)
+        ),
+        Options::default(),
+        STYLE_TOO,
+    );
+    svg_renders(
+        "distinct_attrs 55 x 44000",
+        fixtures::distinct_attrs_svg(55, 44_000),
+        Options {
+            svg_width: Some(64),
+            ..Options::default()
+        },
+    );
+}
+
+/// `<use>` copies of attributes and `style` attributes share the attribute memory budget,
+/// and simplecss's quadratic error positions are bounded (sheets and `style` attributes).
+#[test]
+fn svg_attribute_copies_and_error_positions_are_bounded() {
+    for (name, src, msg) in fixtures::attribute_and_position_reproducers() {
+        svg_fast_err(name, src, Options::default(), msg);
+    }
+    // controls: a few hundred numbers and an ordinary inline style still render
+    let ok = format!(
+        "{SVG_H}<style>.a{{stroke-dasharray:{}}}</style><rect class=\"a\" width=\"10\" height=\"10\" style=\"fill:#1d1d1b;stroke:#000;stroke-width:0.5\"/></svg>",
+        "1 ".repeat(300)
+    );
+    let img = svg_renders("numbers control", ok, Options::default());
+    assert_eq!(img.get_pixel(50, 50).0, [0x1d, 0x1d, 0x1b, 255]);
 }

@@ -605,3 +605,161 @@ pub fn value_desync_reproducers() -> Vec<(&'static str, String)> {
         ),
     ]
 }
+
+/// 55 distinct presentation properties: usvg keeps one owned attribute per property and
+/// element, so `*{...}` with all of them costs memory per element.
+pub const DISTINCT_PROPS: [&str; 55] = [
+    "fill",
+    "stroke",
+    "opacity",
+    "fill-opacity",
+    "stroke-opacity",
+    "stroke-width",
+    "stroke-linecap",
+    "stroke-linejoin",
+    "stroke-miterlimit",
+    "stroke-dasharray",
+    "stroke-dashoffset",
+    "color",
+    "display",
+    "visibility",
+    "fill-rule",
+    "clip-rule",
+    "font-family",
+    "font-size",
+    "font-style",
+    "font-weight",
+    "font-variant",
+    "font-stretch",
+    "letter-spacing",
+    "word-spacing",
+    "text-anchor",
+    "text-decoration",
+    "dominant-baseline",
+    "alignment-baseline",
+    "baseline-shift",
+    "direction",
+    "writing-mode",
+    "stop-color",
+    "stop-opacity",
+    "flood-color",
+    "flood-opacity",
+    "lighting-color",
+    "color-interpolation-filters",
+    "color-interpolation",
+    "shape-rendering",
+    "text-rendering",
+    "image-rendering",
+    "mix-blend-mode",
+    "isolation",
+    "overflow",
+    "paint-order",
+    "mask",
+    "clip-path",
+    "filter",
+    "marker-start",
+    "marker-mid",
+    "marker-end",
+    "transform",
+    "font-kerning",
+    "font-size-adjust",
+    "unicode-bidi",
+];
+
+/// `*{p:1;...}` over the first `n` distinct properties, on `elems` empty groups.
+pub fn distinct_attrs_svg(n: usize, elems: usize) -> String {
+    let decls: String = DISTINCT_PROPS
+        .iter()
+        .take(n)
+        .map(|p| format!("{p}:1;"))
+        .collect();
+    format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><style>*{{{decls}}}</style>{}</svg>",
+        "<g/>".repeat(elems)
+    )
+}
+
+/// The round-4 re-review reproducers: few XML elements, but every `<use>` makes usvg
+/// parse the linked subtree again and apply the style sheet to every copy.
+pub fn use_amplification_reproducers() -> Vec<(&'static str, String)> {
+    let doc = |decls: String, inner: usize, uses: usize| {
+        format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" viewBox=\"0 0 100 100\"><style>*{{{decls}}}</style><defs><g id=\"a\">{}</g></defs>{}</svg>",
+            "<g/>".repeat(inner),
+            "<use xlink:href=\"#a\"/>".repeat(uses)
+        )
+    };
+    let distinct: String = DISTINCT_PROPS
+        .iter()
+        .take(45)
+        .map(|p| format!("{p}:1;"))
+        .collect();
+    vec![
+        (
+            "useamp_fill: 4000 decls, 2000 g, 198 use",
+            doc("fill:red;".repeat(4000), 2000, 198),
+        ),
+        (
+            "h11: 3990 decls, 2400 g, 10 use",
+            doc("fill:red;".repeat(3990), 2400, 10),
+        ),
+        (
+            "useamp_font: 150 font, 2000 g, 198 use",
+            doc("font:1px a;".repeat(150), 2000, 198),
+        ),
+        ("h12: 45 distinct, 4000 g, 97 use", doc(distinct, 4000, 97)),
+    ]
+}
+
+/// Found while fixing round 5: usvg copies every attribute (and re-splits every `style`
+/// attribute) for each `<use>` copy, and simplecss computes a row/column from the start
+/// of the text for every unitless number, so long number lists are quadratic.
+pub fn attribute_and_position_reproducers() -> Vec<(&'static str, String, &'static str)> {
+    let h = "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" viewBox=\"0 0 100 100\">";
+    let props = &DISTINCT_PROPS[..45];
+    let attrs: String = props.iter().map(|p| format!(" {p}=\"1\"")).collect();
+    let style: String = props.iter().map(|p| format!("{p}:1;")).collect();
+    let used = |el: String| {
+        format!(
+            "{h}<defs><g id=\"a\">{}</g></defs>{}</svg>",
+            el.repeat(1990),
+            "<use xlink:href=\"#a\"/>".repeat(199)
+        )
+    };
+    vec![
+        (
+            "use copies of 45 xml attributes",
+            used(format!("<g{attrs}/>")),
+            "svg too complex",
+        ),
+        (
+            "use copies of a 45-declaration style attribute",
+            used(format!("<g style=\"{style}\"/>")),
+            "svg too complex",
+        ),
+        (
+            "sheet with 100k unitless numbers",
+            format!(
+                "{h}<style>*{{stroke-dasharray:{}}}</style><g/></svg>",
+                "1 ".repeat(100_000)
+            ),
+            "svg stylesheet too complex",
+        ),
+        (
+            "sheet with 50k hex colours",
+            format!(
+                "{h}<style>*{{fill:{}}}</style><g/></svg>",
+                "#1a ".repeat(50_000)
+            ),
+            "svg stylesheet too complex",
+        ),
+        (
+            "style attribute with 400k unitless numbers",
+            format!(
+                "{h}<g style=\"stroke-dasharray:{}\"/></svg>",
+                "1 ".repeat(400_000)
+            ),
+            "svg stylesheet too complex",
+        ),
+    ]
+}

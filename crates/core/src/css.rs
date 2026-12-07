@@ -72,11 +72,27 @@ const MAX_SELECTOR_BOUND: u64 = 2000;
 /// simplecss clones a rule's declaration list for every selector of its list; selector
 /// bound x declaration bound caps the cloned declarations (about 40 bytes each).
 const MAX_CLONED_DECLARATIONS: u64 = 1_000_000;
-/// usvg writes every declaration of every matching rule into every element, expanding
-/// shorthands; weighted declarations x elements.
-const MAX_DECLARATION_APPLICATIONS: u64 = 10_000_000;
-/// Extra weight of a `font` / `marker` shorthand (usvg writes 14 attributes for `font`).
-const SHORTHAND_EXTRA: u64 = 13;
+/// Memory usvg keeps per declaration it writes into an element instance: one owned
+/// attribute per distinct presentation property (measured about 81-85 bytes per write
+/// when every write is a distinct property).
+const BYTES_PER_APPLICATION: u64 = 85;
+/// Memory budget for attributes written from style sheets (wasm32 has about 4 GiB
+/// shared by all workers).
+const CSS_ATTRIBUTE_BUDGET: u64 = 200 << 20;
+/// usvg writes every declaration of every matching rule into every parsed element
+/// instance, expanding shorthands: weighted declarations x instances (about 2.47e6, also
+/// well under a second of writes at about 63 ns each).
+const MAX_DECLARATION_APPLICATIONS: u64 = CSS_ATTRIBUTE_BUDGET / BYTES_PER_APPLICATION;
+/// Extra weight of a `font` shorthand (usvg writes 14 attributes for it).
+const FONT_EXTRA: u64 = 13;
+/// Extra weight of a `marker` shorthand (usvg writes 3 attributes for it).
+const MARKER_EXTRA: u64 = 2;
+/// simplecss builds every error with a row and column, counting from the start of the
+/// text (stream.rs `gen_text_pos`), and it errors on every unitless number and every
+/// `#` followed by a digit (lib.rs:502-560), so a long sheet or `style` attribute full of
+/// numbers is quadratic. Bound: error sites x text length (measured about 0.26 ns per
+/// unit natively, so about 0.5 s).
+const MAX_POSITION_WORK: u64 = 2_000_000_000;
 const MAX_QUOTED: usize = 1024;
 /// Brace nesting inside a skipped `@media` block (the block itself is level 1).
 const MAX_MEDIA_DEPTH: u32 = 4;
@@ -92,10 +108,12 @@ pub(crate) struct CssStats {
     pub(crate) colons: u64,
     /// Byte level: `,` + `{` + 1 for each style text.
     pub(crate) selector_bound: u64,
-    /// Byte level: `font` / `marker` names (see `shorthands`).
-    pub(crate) shorthands: u64,
-    /// Per rule: selectors x (`:` bytes + 13 x shorthands) of its declaration block.
+    /// Byte level: extra weight of `font` / `marker` names (see `shorthand_extra`).
+    pub(crate) shorthand_extra: u64,
+    /// Per rule: selectors x (`:` bytes + shorthand extra) of its declaration block.
     pub(crate) applied: u64,
+    /// Error sites x text length, summed over sheets (see `MAX_POSITION_WORK`).
+    position_work: u64,
     /// Selectors the strict parser found.
     pub(crate) selectors: u64,
     /// Selectors by number of descendant combinators (0..=3).
@@ -112,14 +130,15 @@ fn name_byte(c: u8) -> bool {
     c.is_ascii_alphanumeric() || c == b'_' || c == b'-'
 }
 
-/// Occurrences of `font` / `marker` (ASCII case-insensitive) not followed by a name byte:
-/// an upper bound on declarations whose name is exactly `font` or `marker`.
-fn shorthands(b: &[u8]) -> u64 {
+/// Occurrences of `font` / `marker` (ASCII case-insensitive) not followed by a name byte
+/// bound the declarations whose name is exactly `font` or `marker`; returns their extra
+/// weight (13 per `font`, 2 per `marker`).
+fn shorthand_extra(b: &[u8]) -> u64 {
     let mut n = 0u64;
     for (i, &c) in b.iter().enumerate() {
-        let word: &[u8] = match c | 0x20 {
-            b'f' => b"font",
-            b'm' => b"marker",
+        let (word, extra): (&[u8], u64) = match c | 0x20 {
+            b'f' => (b"font", FONT_EXTRA),
+            b'm' => (b"marker", MARKER_EXTRA),
             _ => continue,
         };
         let rest = b.get(i..).unwrap_or_default();
@@ -128,10 +147,73 @@ fn shorthands(b: &[u8]) -> u64 {
             .is_some_and(|w| w.eq_ignore_ascii_case(word))
             && !rest.get(word.len()).is_some_and(|&c| name_byte(c))
         {
-            n += 1;
+            n = n.saturating_add(extra);
         }
     }
     n
+}
+
+/// Upper bound on the errors simplecss reports while tokenizing `b` (each error scans
+/// from the start of the text to its position). Every number or `#` term starts with a
+/// byte in `[0-9+\-.#]`; a term never starts right after a digit (digits are consumed
+/// greedily) unless it starts with `.`, so counting those bytes that are `.` or not
+/// preceded by a digit bounds the term errors. Other errors (a bad name, a missing `:`,
+/// a failed selector) end a declaration, block or selector, so they are bounded by the
+/// `:`, `,` and `{` bytes.
+fn error_sites(b: &[u8]) -> u64 {
+    let mut sites = 0u64;
+    let mut prev_digit = false;
+    for &c in b {
+        let term_start = c == b'.'
+            || (matches!(c, b'0'..=b'9' | b'+' | b'-' | b'#') && !prev_digit)
+            || matches!(c, b':' | b',' | b'{');
+        if term_start {
+            sites += 1;
+        }
+        prev_digit = c.is_ascii_digit();
+    }
+    sites
+}
+
+/// simplecss's error-position work for a `style` attribute value.
+fn position_work(b: &[u8]) -> u64 {
+    error_sites(b)
+        .saturating_add(1)
+        .saturating_mul(b.len() as u64)
+}
+
+/// What usvg parses per element instance (a `<use>` copy is parsed again): the element,
+/// the attributes it keeps (XML attributes and inline `style` declarations, `font` and
+/// `marker` weighted), and simplecss's position work for its `style` attribute.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Parsed {
+    pub(crate) elements: u64,
+    pub(crate) attributes: u64,
+    pub(crate) inline_work: u64,
+}
+
+impl Parsed {
+    /// One element with `attributes` XML attributes and an optional `style` attribute.
+    pub(crate) fn element(attributes: usize, style: Option<&str>) -> Self {
+        let (decls, work) = style.map_or((0, 0), |v| {
+            let b = v.as_bytes();
+            (
+                count(b, b':').saturating_add(shorthand_extra(b)),
+                position_work(b),
+            )
+        });
+        Parsed {
+            elements: 1,
+            attributes: (attributes as u64).saturating_add(decls),
+            inline_work: work,
+        }
+    }
+
+    pub(crate) fn add(&mut self, o: &Parsed, elements_cap: u64) {
+        self.elements = self.elements.saturating_add(o.elements).min(elements_cap);
+        self.attributes = self.attributes.saturating_add(o.attributes);
+        self.inline_work = self.inline_work.saturating_add(o.inline_work);
+    }
 }
 
 /// Plain value byte (outside strings, comments and parentheses).
@@ -529,13 +611,18 @@ pub(crate) fn scan(text: &str, st: &mut CssStats) -> Result<(), ForgeError> {
     {
         return Err(too());
     }
-    st.shorthands = st.shorthands.saturating_add(shorthands(b));
+    st.shorthand_extra = st.shorthand_extra.saturating_add(shorthand_extra(b));
     // 2. strict grammar
     let mut p = P { b, i: 0 };
+    // simplecss errors happen while it tokenizes rules and at-rule names; comments
+    // between statements and the raw-skipped `@font-face` / `@media` bodies (whose spans
+    // the grammar makes match simplecss's) produce none, so a large data URI is free
+    let mut sites = 1u64;
     loop {
         p.ws_comments()?;
         let Some(c) = p.peek() else { break };
         if c == b'@' {
+            sites += 1;
             p.i += 1;
             let kw = p.ident()?;
             if kw.eq_ignore_ascii_case(b"import") {
@@ -570,6 +657,7 @@ pub(crate) fn scan(text: &str, st: &mut CssStats) -> Result<(), ForgeError> {
             }
             continue;
         }
+        let rule_start = p.i;
         let mut sels = Vec::new();
         loop {
             sels.push(p.selector()?);
@@ -586,8 +674,8 @@ pub(crate) fn scan(text: &str, st: &mut CssStats) -> Result<(), ForgeError> {
         let start = p.i;
         p.declarations()?;
         let block = b.get(start..p.i).unwrap_or_default();
-        let weight =
-            count(block, b':').saturating_add(SHORTHAND_EXTRA.saturating_mul(shorthands(block)));
+        let weight = count(block, b':').saturating_add(shorthand_extra(block));
+        sites = sites.saturating_add(error_sites(b.get(rule_start..p.i).unwrap_or_default()));
         let n = sels.len() as u64;
         st.selectors = st.selectors.saturating_add(n);
         st.applied = st.applied.saturating_add(n.saturating_mul(weight));
@@ -600,21 +688,47 @@ pub(crate) fn scan(text: &str, st: &mut CssStats) -> Result<(), ForgeError> {
             }
         }
     }
+    st.position_work = st
+        .position_work
+        .saturating_add(sites.saturating_mul(b.len() as u64));
+    if st.position_work > MAX_POSITION_WORK {
+        return Err(too());
+    }
     Ok(())
 }
 
 /// Document-level caps once every sheet has been scanned. Every declaration is assumed
-/// to apply to every element (no selector is trusted to match fewer).
-pub(crate) fn check(st: &CssStats, elements: u64, depth_hist: &[u64]) -> Result<(), ForgeError> {
-    let bytes_weighted = st
-        .colons
-        .saturating_add(SHORTHAND_EXTRA.saturating_mul(st.shorthands));
-    if st.selectors.saturating_mul(elements) > MAX_SELECTOR_MATCHES
-        || bytes_weighted.saturating_mul(elements) > MAX_DECLARATION_APPLICATIONS
-        || st.applied.saturating_mul(elements) > MAX_DECLARATION_APPLICATIONS
+/// to apply to every parsed element instance (no selector is trusted to match fewer).
+/// `parsed` counts what usvg parses, `<use>` copies included (`parsed.elements` >=
+/// `elements`); simplecss matches each copy against its XML node, so ancestor
+/// backtracking for a copy is bounded by the deepest XML element. Attributes usvg keeps
+/// (from XML, inline `style` and the style sheets) share one memory budget.
+pub(crate) fn check(
+    st: &CssStats,
+    elements: u64,
+    parsed: &Parsed,
+    depth_hist: &[u64],
+) -> Result<(), ForgeError> {
+    let instances = parsed.elements.max(elements);
+    let bytes_weighted = st.colons.saturating_add(st.shorthand_extra);
+    let kept = |per_instance: u64| {
+        per_instance
+            .saturating_mul(instances)
+            .saturating_add(parsed.attributes)
+    };
+    // attribute copies alone (no style sheet involved)
+    if parsed.attributes > MAX_DECLARATION_APPLICATIONS {
+        return Err(corrupt("svg too complex"));
+    }
+    if st.selectors.saturating_mul(instances) > MAX_SELECTOR_MATCHES
+        || kept(bytes_weighted) > MAX_DECLARATION_APPLICATIONS
+        || kept(st.applied) > MAX_DECLARATION_APPLICATIONS
+        || st.position_work.saturating_add(parsed.inline_work) > MAX_POSITION_WORK
     {
         return Err(too());
     }
+    let copies = (instances - elements) as f64;
+    let deepest = depth_hist.len().saturating_sub(1) as f64;
     let choose = |d: f64, k: usize| match k {
         0 => 1.0,
         1 => d,
@@ -630,7 +744,8 @@ pub(crate) fn check(st: &CssStats, elements: u64, depth_hist: &[u64]) -> Result<
             .iter()
             .enumerate()
             .map(|(d, &e)| e as f64 * choose(d as f64, k).max(1.0))
-            .sum();
+            .sum::<f64>()
+            + copies * choose(deepest, k).max(1.0);
         work += n as f64 * per_selector;
     }
     if work > MAX_DESCENDANT_WORK {

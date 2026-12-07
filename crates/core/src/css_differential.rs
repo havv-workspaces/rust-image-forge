@@ -13,11 +13,11 @@ struct Simplecss {
     rules: u64,
     /// Declarations over all rules after the expansion.
     expanded: u64,
-    /// Same, with `font` / `marker` weighing 14.
+    /// Same, with `font` weighing 14 and `marker` 3.
     expanded_weighted: u64,
     /// Distinct declarations (the expansion clones them, so the name pointer is shared).
     unique: u64,
-    unique_shorthands: u64,
+    unique_shorthand_extra: u64,
 }
 
 fn measure(text: &str) -> Simplecss {
@@ -28,18 +28,21 @@ fn measure(text: &str) -> Simplecss {
         expanded: 0,
         expanded_weighted: 0,
         unique: 0,
-        unique_shorthands: 0,
+        unique_shorthand_extra: 0,
     };
     for rule in &sheet.rules {
         for d in &rule.declarations {
-            let heavy = d.name == "font" || d.name == "marker";
+            // usvg writes 14 attributes for `font`, 3 for `marker`
+            let weight = match d.name {
+                "font" => 14,
+                "marker" => 3,
+                _ => 1,
+            };
             m.expanded += 1;
-            m.expanded_weighted += if heavy { 14 } else { 1 };
+            m.expanded_weighted += weight;
             if seen.insert(d.name.as_ptr() as usize) {
                 m.unique += 1;
-                if heavy {
-                    m.unique_shorthands += 1;
-                }
+                m.unique_shorthand_extra += weight - 1;
             }
         }
     }
@@ -52,12 +55,13 @@ fn bounds(text: &str) -> Option<CssStats> {
     scan(text, &mut st).ok().map(|()| st)
 }
 
-fn assert_within(text: &str, st: &CssStats) {
+/// Checks the bounds; returns simplecss's distinct declaration count.
+fn assert_within(text: &str, st: &CssStats) -> u64 {
     let m = measure(text);
     let ctx = || format!("sheet {text:?}");
     assert!(m.unique <= st.colons, "declarations: {}", ctx());
     assert!(
-        m.unique_shorthands <= st.shorthands,
+        m.unique_shorthand_extra <= st.shorthand_extra,
         "shorthands: {}",
         ctx()
     );
@@ -69,6 +73,7 @@ fn assert_within(text: &str, st: &CssStats) {
         ctx()
     );
     assert!(m.expanded_weighted <= st.applied, "applied: {}", ctx());
+    m.unique
 }
 
 const SELECTORS: &[&str] = &[
@@ -96,7 +101,6 @@ const DECLARATIONS: &[&str] = &[
     "fill:url(\"#g\")",
     "fill:url( '#g' )",
     "font:1px a",
-    "font:italic bold 12px/30px Georgia, serif",
     "font-family:'Be Vietnam Pro', Roboto",
     "font-family:\u{5fae}\u{8f6f}\u{96c5}\u{9ed1}",
     "font-family:Ph\u{f4}ng ch\u{1eef}",
@@ -105,18 +109,51 @@ const DECLARATIONS: &[&str] = &[
     "stroke:rgb(1,2,3)",
     "opacity:.5 !important",
     "fill:red /* \u{111}\u{1ecf} */",
-    "a:b:c",
-    "x:%",
-    "fill:",
     "-webkit-x:1",
     "stroke-dasharray:1,2",
     "fill:#fff",
     "FILL:RED",
     "font-size:12px",
     "filter:url(#f) blur(2px)",
-    "x:a=b",
     "Font:1px a",
     "marker : none",
+];
+
+/// Selectors and declarations simplecss reads without errors or commas, for the large
+/// sheets (simplecss computes a text position from the start of the sheet for every
+/// error, even for a unitless number, which makes error-heavy large sheets slow to parse
+/// in a debug build; see `MAX_POSITION_WORK`).
+const PLAIN_SELECTORS: &[&str] = &[
+    "*", "g", "rect", ".a", "#i", "g > .b", "a b c", "g + rect", ".a.b", "RECT.A", "*.a",
+];
+const PLAIN_DECLARATIONS: &[&str] = &[
+    "fill:red",
+    "fill: url(#g)",
+    "fill:url(\"#g\")",
+    "font:1px a",
+    "marker:url(#m)",
+    "marker-start:none",
+    "opacity:50% !important",
+    "fill:red /* \u{111}\u{1ecf} */",
+    "-webkit-x:1px",
+    "fill:#fff",
+    "FILL:RED",
+    "font-size:12px",
+    "filter:url(#f) blur(2px)",
+    "Font:1px a",
+    "marker : none",
+    "font-family:\u{5fae}\u{8f6f}\u{96c5}\u{9ed1}",
+    "font-family:Ph\u{f4}ng ch\u{1eef}",
+];
+
+/// Declarations after which simplecss abandons the rest of the block (a value byte it
+/// cannot read, or an empty value); picked rarely so blocks stay long.
+const ODD_DECLARATIONS: &[&str] = &[
+    "font:italic bold 12px/30px Georgia, serif",
+    "a:b:c",
+    "x:%",
+    "fill:",
+    "x:a=b",
 ];
 
 const HOSTILE: &[&str] = &[
@@ -181,7 +218,14 @@ impl Rng {
 
 fn sheet(r: &mut Rng) -> String {
     let mut s = String::new();
-    for _ in 0..(1 + r.next() % 5) {
+    // sizes: a quarter tiny, most medium (tens of declarations), some near the caps
+    let (rules, max_decls, max_selectors, large) = match r.next() % 64 {
+        0..=15 => (1 + r.next() % 5, 5, 3, false),
+        16..=62 => (10 + r.next() % 40, 8, 3, false),
+        // up to the caps: ':' <= 4000 and (',' + '{') x ':' <= 1e6
+        _ => (150 + r.next() % 150, 20, 1, true),
+    };
+    for _ in 0..rules {
         match r.next() % 10 {
             0 => s.push_str("@media print { .x { fill: red } } "),
             1 => s.push_str(
@@ -190,7 +234,7 @@ fn sheet(r: &mut Rng) -> String {
             2 => s.push_str("/* \u{111}\u{1ecf} { } */ "),
             _ => {}
         }
-        for k in 0..(1 + r.next() % 3) {
+        for k in 0..(1 + r.next() % max_selectors) {
             if k > 0 {
                 s.push_str(if r.next().is_multiple_of(4) {
                     " /* c */ , "
@@ -198,23 +242,31 @@ fn sheet(r: &mut Rng) -> String {
                     ", "
                 });
             }
-            s.push_str(r.pick(SELECTORS));
+            s.push_str(r.pick(if large { PLAIN_SELECTORS } else { SELECTORS }));
         }
         s.push_str(if r.next().is_multiple_of(4) {
             " /* gap */ {"
         } else {
             " {"
         });
-        for k in 0..(r.next() % 5) {
+        for k in 0..(r.next() % max_decls) {
             if k > 0 {
                 s.push(';');
             }
-            s.push_str(r.pick(DECLARATIONS));
+            s.push_str(if large {
+                r.pick(PLAIN_DECLARATIONS)
+            } else if r.next().is_multiple_of(25) {
+                r.pick(ODD_DECLARATIONS)
+            } else {
+                r.pick(DECLARATIONS)
+            });
         }
         if r.next().is_multiple_of(2) {
             s.push(';');
         }
-        s.push_str("} ");
+        // one rule per line, as editors write them (simplecss reports a column for
+        // every error by scanning back to the previous newline)
+        s.push_str("}\n");
     }
     // half of the sheets get 1-3 hostile edits at random places
     if r.next().is_multiple_of(2) {
@@ -243,20 +295,29 @@ fn sheet(r: &mut Rng) -> String {
 fn simplecss_stays_within_the_bounds_of_accepted_sheets() {
     let mut r = Rng(0x1234_5678);
     let (mut accepted, mut refused) = (0u32, 0u32);
-    for _ in 0..6000 {
+    // simplecss's distinct declarations in each accepted sheet
+    let mut sizes = Vec::new();
+    for _ in 0..4000 {
         let s = sheet(&mut r);
         match bounds(&s) {
             Some(st) => {
                 accepted += 1;
-                assert_within(&s, &st);
+                sizes.push(assert_within(&s, &st));
             }
             None => refused += 1,
         }
     }
-    eprintln!("differential: {accepted} accepted, {refused} refused");
-    // the property must have been exercised on both sides
-    assert!(accepted >= 2000, "accepted {accepted}, refused {refused}");
-    assert!(refused >= 1000, "accepted {accepted}, refused {refused}");
+    sizes.sort_unstable();
+    let median = sizes.get(sizes.len() / 2).copied().unwrap_or(0);
+    let max = sizes.last().copied().unwrap_or(0);
+    eprintln!(
+        "differential: {accepted} accepted, {refused} refused; declarations per accepted sheet: median {median}, max {max}"
+    );
+    // the property must have been exercised on both sides, and on large sheets
+    assert!(accepted >= 1500, "accepted {accepted}, refused {refused}");
+    assert!(refused >= 800, "accepted {accepted}, refused {refused}");
+    assert!(median >= 40, "median {median}");
+    assert!(max >= 2500, "max {max}");
 }
 
 #[test]

@@ -228,10 +228,15 @@ enum Mark {
 
 struct Frame {
     node: usize,
-    /// (target node, multiplier)
-    edges: Vec<(usize, u64)>,
+    /// (target node, multiplier, whether usvg parses the target again here)
+    edges: Vec<(usize, u64, bool)>,
     next: usize,
     size: u64,
+    /// What usvg's svgtree parse does for this node: itself, its children, and the linked
+    /// subtree of every `<use>` (usvg-0.45.1 svgtree/parse.rs:546-621 re-runs
+    /// `parse_xml_node`, which copies the attributes and applies the style sheet and the
+    /// `style` attribute again, parse.rs:377-383).
+    parsed: crate::css::Parsed,
     depth: u32,
 }
 
@@ -251,6 +256,9 @@ fn check_references(doc: &roxmltree::Document) -> Result<(), ForgeError> {
     // element depth (document order visits parents first)
     let mut depth_of = vec![0u32; nodes.len()];
     let mut depth_hist: Vec<u64> = Vec::new();
+    // per node, what one parse of the element itself costs (children not included)
+    let mut own = vec![crate::css::Parsed::default(); nodes.len()];
+    let mut own_total = crate::css::Parsed::default();
     for (i, n) in nodes.iter().enumerate() {
         if let Some(slot) = index.get_mut(n.id().get_usize()) {
             *slot = i;
@@ -277,6 +285,11 @@ fn check_references(doc: &roxmltree::Document) -> Result<(), ForgeError> {
         }
         elements = elements.saturating_add(1);
         vertices = vertices.saturating_add(vertex_bound(*n));
+        let weight = crate::css::Parsed::element(n.attributes().count(), n.attribute("style"));
+        own_total.add(&weight, u64::MAX);
+        if let Some(slot) = own.get_mut(i) {
+            *slot = weight;
+        }
         if let Some(id) = n.attribute("id") {
             ids.entry(id).or_insert(i); // first wins, as in usvg
         }
@@ -323,17 +336,19 @@ fn check_references(doc: &roxmltree::Document) -> Result<(), ForgeError> {
     if stops > MAX_STOPS_TOTAL {
         return Err(corrupt("svg gradient too complex"));
     }
-    crate::css::check(&css, elements, &depth_hist)?;
-    let edges_of = |i: usize| -> Vec<(usize, u64)> {
+    // Cheap first pass: every element is parsed at least once.
+    crate::css::check(&css, elements, &own_total, &depth_hist)?;
+    let edges_of = |i: usize| -> Vec<(usize, u64, bool)> {
         let Some(n) = nodes.get(i) else {
             return Vec::new();
         };
-        let mut e: Vec<(usize, u64)> = n
+        let mut e: Vec<(usize, u64, bool)> = n
             .children()
             .filter(|c| c.is_element())
             .filter_map(|c| index.get(c.id().get_usize()).copied())
-            .map(|c| (c, 1))
+            .map(|c| (c, 1, true))
             .collect();
+        let is_use = n.tag_name().name() == "use";
         for a in n.attributes() {
             // Only elements whose href usvg follows (not `<a>` links).
             let is_href = a.name() == "href"
@@ -358,7 +373,7 @@ fn check_references(doc: &roxmltree::Document) -> Result<(), ForgeError> {
                 targets
                     .into_iter()
                     .filter_map(|t| ids.get(t).copied())
-                    .map(|t| (t, mult)),
+                    .map(|t| (t, mult, is_use && is_href)),
             );
         }
         e
@@ -366,6 +381,7 @@ fn check_references(doc: &roxmltree::Document) -> Result<(), ForgeError> {
 
     let mut mark = vec![Mark::New; nodes.len()];
     let mut size = vec![0u64; nodes.len()];
+    let mut parsed = vec![crate::css::Parsed::default(); nodes.len()];
     let mut depth = vec![0u32; nodes.len()];
     let root = nodes
         .iter()
@@ -384,19 +400,23 @@ fn check_references(doc: &roxmltree::Document) -> Result<(), ForgeError> {
             edges: edges_of(i),
             next: 0,
             size: 1,
+            parsed: own.get(i).copied().unwrap_or_default(),
             depth: 1,
         });
         Ok(())
     };
     start(root, &mut stack, &mut mark)?;
     while let Some(top) = stack.last_mut() {
-        if let Some(&(t, mult)) = top.edges.get(top.next) {
+        if let Some(&(t, mult, reparsed)) = top.edges.get(top.next) {
             top.next += 1;
             match mark.get(t).copied() {
                 Some(Mark::Open) => return Err(corrupt("svg has recursive references")),
                 Some(Mark::Done) => {
                     let s = size.get(t).copied().unwrap_or(0).saturating_mul(mult);
                     top.size = top.size.saturating_add(s).min(MAX_EXPANDED + 1);
+                    if reparsed && let Some(p) = parsed.get(t) {
+                        top.parsed.add(p, MAX_EXPANDED + 1);
+                    }
                     let d = depth.get(t).copied().unwrap_or(0).saturating_add(1);
                     top.depth = top.depth.max(d);
                     if top.depth > MAX_EFFECTIVE_DEPTH {
@@ -413,16 +433,22 @@ fn check_references(doc: &roxmltree::Document) -> Result<(), ForgeError> {
             continue;
         }
         let Some(done) = stack.pop() else { break };
-        if let (Some(m), Some(s), Some(d)) = (
+        if let (Some(m), Some(s), Some(p), Some(d)) = (
             mark.get_mut(done.node),
             size.get_mut(done.node),
+            parsed.get_mut(done.node),
             depth.get_mut(done.node),
         ) {
             *m = Mark::Done;
             *s = done.size;
+            *p = done.parsed;
             *d = done.depth;
         }
     }
+    // Style sheets, `style` attributes and attribute copies apply once per parsed element
+    // instance, `<use>` copies included; refused here, before usvg builds anything.
+    let all = parsed.get(root).copied().unwrap_or(own_total);
+    crate::css::check(&css, elements, &all, &depth_hist)?;
     let mut total = size.get(root).copied().unwrap_or(0);
     if !css_targets.is_empty() {
         // A style sheet can apply its references to every element (markers per vertex).
