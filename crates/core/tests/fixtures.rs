@@ -519,3 +519,89 @@ pub fn ico_with_entries(n: usize) -> Vec<u8> {
 pub fn ico_with_raw_entry(w: u8, h: u8, data: &[u8]) -> Vec<u8> {
     ico_dir(&[(w, h, data.to_vec())])
 }
+
+/// The reviewer's measured reproducers (round-3 re-review). Each made simplecss see far
+/// more declarations than the strict parser counted (`!` and `*` end a value in
+/// simplecss, function skipping crosses `}`, a quote inside `url(...)` re-synchronises
+/// strings). Every one must be refused by the pre-pass, before usvg builds a tree. The
+/// 100k-element variants are scaled to 20k so the debug-build XML parse stays fast; the
+/// element count does not change why they are refused.
+pub fn value_desync_reproducers() -> Vec<(&'static str, String)> {
+    let doc = |style: String, elems: usize| {
+        format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><style>{style}</style>{}</svg>",
+            "<g/>".repeat(elems)
+        )
+    };
+    let quote_part = format!(";x:\"!{}fill:red\"", "fill:red!".repeat(112));
+    vec![
+        (
+            "bang 28k, 10k g",
+            doc(format!("*{{{}}}", "fill:red!".repeat(28_000)), 10_000),
+        ),
+        (
+            "bang 28k, 20k g (measured with 100k)",
+            doc(format!("*{{{}}}", "fill:red!".repeat(28_000)), 20_000),
+        ),
+        (
+            "bang important 10k, 10k g",
+            doc(
+                format!("*{{{}}}", "fill:red!important ".repeat(10_000)),
+                10_000,
+            ),
+        ),
+        (
+            "ie star 10k, 10k g",
+            doc(
+                format!("*{{fill:red {}}}", "*fill:red ".repeat(10_000)),
+                10_000,
+            ),
+        ),
+        (
+            "bang font 5k, 10k g",
+            doc(format!("*{{{}}}", "font:1px a!".repeat(5_000)), 10_000),
+        ),
+        (
+            "bang clone 500 x 20k",
+            doc(
+                format!("{}*{{{}}}", "*,".repeat(499), "fill:red!".repeat(20_000)),
+                1,
+            ),
+        ),
+        (
+            "bang clone 1999 x 27k",
+            doc(
+                format!("{}*{{{}}}", "*,".repeat(1998), "fill:red!".repeat(27_000)),
+                1,
+            ),
+        ),
+        (
+            "function across rules, 10k g",
+            doc(
+                format!("*{{a:f(}}#i{{b:c);{}}}", "fill:red;".repeat(1998)),
+                10_000,
+            ),
+        ),
+        (
+            "function across rules, 20k g (measured with 100k)",
+            doc(
+                format!("*{{a:f(}}#i{{b:c);{}}}", "fill:red;".repeat(1998)),
+                20_000,
+            ),
+        ),
+        (
+            "function across rules, font, 20k g (measured with 100k)",
+            doc(
+                format!("*{{a:f(}}#i{{b:c);{}}}", "font:1px a;".repeat(1998)),
+                20_000,
+            ),
+        ),
+        (
+            "quote inside url(), 10k g",
+            doc(
+                format!("*{{fill:url(\"a)\"){}}}", quote_part.repeat(200)),
+                10_000,
+            ),
+        ),
+    ]
+}

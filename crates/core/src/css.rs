@@ -1,45 +1,60 @@
-//! Strict allow-list parser for SVG `<style>` sheets.
+//! Bounds and a strict allow-list parser for SVG `<style>` sheets.
 //!
-//! usvg hands `<style>` text to simplecss, whose matching cost is not bounded
-//! (descendant backtracking, every declaration applied to every matching element, the
-//! declaration list cloned per selector). Counting tokens loosely is not enough, because
-//! any difference between a loose scanner and simplecss's own tokenisation can hide a
-//! rule. So this module ACCEPTS ONLY a small, unambiguous subset and refuses everything
-//! else with `Corrupt("svg stylesheet too complex")`; nothing is ever skipped silently.
+//! usvg hands `<style>` text to simplecss, whose cost is not bounded (descendant
+//! backtracking, every declaration of every matching rule applied to every element, the
+//! declaration list cloned per selector of a list). Two independent lines of defence:
 //!
-//! `@media` and `@font-face` bodies are skipped exactly the way simplecss skips at-rules
-//! (raw brace counting), so they cost nothing at match time; they still count toward the
-//! 256 KiB sheet cap enforced by the caller.
+//! 1. **Byte-level upper bounds** over the whole text (comments, `@media` and `@font-face`
+//!    bodies included), which hold whatever simplecss makes of the declarations:
+//!    - every simplecss declaration consumes one `:` byte, so `colons` bounds them;
+//!    - every simplecss rule with declarations consumed one `{` and its selectors are
+//!      separated by `,`, so `,` + `{` + 1 bounds the selectors;
+//!    - usvg expands only the declarations named exactly `font` (14 attributes) and
+//!      `marker` (3); a name equal to one of them is the substring `font` / `marker`
+//!      (any case) followed by a byte that cannot continue a CSS name, so counting those
+//!      occurrences bounds the heavy declarations.
+//! 2. **A strict grammar** that refuses (never skips) everything outside a small subset,
+//!    so every accepted rule's declaration block is exactly the `{ ... }` span simplecss
+//!    reads for that rule. In particular a declaration value may not contain `*`, a `!`
+//!    other than a final `!important`, nested or unclosed parentheses, or quotes, `;`,
+//!    braces or comments inside parentheses (except one quoted string directly inside
+//!    `url(...)`), and comments inside declaration blocks or between selectors may not
+//!    contain braces. That makes the per-rule bound "selectors of the rule x `:` bytes of
+//!    its block" hold as well; it is what charges a selector list for applying its
+//!    declarations once per selector.
 //!
-//! Accepted grammar (ASCII only, no backslash anywhere, no `<`, no NUL):
+//! All refusals return `Corrupt("svg stylesheet too complex")`.
+//!
+//! Accepted grammar (no backslash, no `<`, no NUL anywhere; non-ASCII only inside
+//! comments, declaration values and skipped at-rule bodies):
 //!
 //! ```text
-//! sheet       := (ws | comment | rule | import | font-face)*
+//! sheet       := (ws | comment | rule | import | font-face | media)*
 //! import      := '@import' [^{};]* ';'
 //! font-face   := '@font-face' ws* '{' [^{}]* '}'           (body skipped, as simplecss does)
 //! media       := '@media' [^;{}"']* '{' body '}'            (body skipped, as simplecss does:
 //!                body has no quotes, braces balance, nesting <= 4; its rules never apply)
-//! rule        := selector (',' selector)* '{' declarations '}'
+//! rule        := selector gap (',' gap selector gap)* '{' declarations '}'
+//! gap         := (ws | comment-nb)*                         (comment-nb: no braces inside)
 //! selector    := compound (combinator compound)*           combinator: ws | '>' | '+'
-//! compound    := simple+   (no whitespace inside)
+//! compound    := simple+   (no whitespace or comment inside)
 //! simple      := name | '*' | '.' ident | '#' ident | ':' pseudo | '[' name ('=' attr)? ']'
 //! name        := ident ('|' ident)?
 //! attr        := ident | '"' [^"{};\]\n]* '"' | '\'' [^'{};\]\n]* '\''
 //! pseudo      := first-child | last-child | link | visited | hover | active | focus
-//! declarations:= (ws | comment)* (decl ((ws|comment)* ';' (ws|comment)* decl)* ';'?)?
-//! decl        := '-'? ident ws* ':' value
-//! value       := ([A-Za-z0-9 \t\r\n#%.,()+\-_/!:*=] | quoted)+   (no "/*", no braces, no ';')
+//! declarations:= (gap | ';' | decl)*
+//! decl        := '-'? ident gap ':' value
+//! value       := (plain | comment-nb | quoted | group | '!important' gap &[;}])*
+//! plain       := [A-Za-z0-9 \t\r\n#%.,+\-_/:=] | non-ASCII
 //! quoted      := '"' [^"{};\n]{0,1024} '"' | '\'' [^'{};\n]{0,1024} '\''
+//! group       := '(' (plain but not "/*")* ')'
+//!              | 'url(' ws* string ws* ')'   (string: one quoted string without ( ) ; { } or quotes)
 //! ```
-//!
-//! Every accepted rule ends at the same `{` / `}` that simplecss finds (no braces can
-//! appear inside selectors, values or the `@font-face` body), so the counts below are
-//! upper bounds on what simplecss and usvg will do.
 
 use crate::ForgeError;
 use crate::probe::corrupt;
 
-/// Selectors (comma-separated parts of every rule) in all style sheets.
+/// Selectors (comma-separated parts of every rule) the strict parser found.
 const MAX_SELECTORS: u64 = 2000;
 /// usvg/simplecss matches every selector against every element.
 const MAX_SELECTOR_MATCHES: u64 = 10_000_000;
@@ -50,17 +65,21 @@ const MAX_COMBINATORS: u32 = 3;
 /// Measured at about 10 ns per unit natively, so this cap is roughly 1 s natively
 /// (slower in wasm).
 const MAX_DESCENDANT_WORK: f64 = 1e8;
-const MAX_DECLARATIONS: u64 = 2000;
-/// simplecss clones a rule's declaration list for every selector of its list.
-const MAX_CLONED_DECLARATIONS: u64 = 100_000;
-/// usvg applies every declaration of every matching rule to every element, expanding
-/// shorthands; weighted declarations x matched elements.
+/// Byte-level bound on declarations: `:` bytes in all style text.
+const MAX_COLONS: u64 = 4000;
+/// Byte-level bound on selectors: `,` + `{` + 1 per style text.
+const MAX_SELECTOR_BOUND: u64 = 2000;
+/// simplecss clones a rule's declaration list for every selector of its list; selector
+/// bound x declaration bound caps the cloned declarations (about 40 bytes each).
+const MAX_CLONED_DECLARATIONS: u64 = 1_000_000;
+/// usvg writes every declaration of every matching rule into every element, expanding
+/// shorthands; weighted declarations x elements.
 const MAX_DECLARATION_APPLICATIONS: u64 = 10_000_000;
+/// Extra weight of a `font` / `marker` shorthand (usvg writes 14 attributes for `font`).
+const SHORTHAND_EXTRA: u64 = 13;
 const MAX_QUOTED: usize = 1024;
 /// Brace nesting inside a skipped `@media` block (the block itself is level 1).
 const MAX_MEDIA_DEPTH: u32 = 4;
-/// Shorthands usvg expands into many attributes.
-const SHORTHAND_WEIGHT: u64 = 14;
 
 fn too() -> ForgeError {
     corrupt("svg stylesheet too complex")
@@ -69,19 +88,76 @@ fn too() -> ForgeError {
 /// Totals over every accepted style sheet of a document.
 #[derive(Default)]
 pub(crate) struct CssStats {
-    selectors: u64,
+    /// Byte level: `:` bytes in all style text.
+    pub(crate) colons: u64,
+    /// Byte level: `,` + `{` + 1 for each style text.
+    pub(crate) selector_bound: u64,
+    /// Byte level: `font` / `marker` names (see `shorthands`).
+    pub(crate) shorthands: u64,
+    /// Per rule: selectors x (`:` bytes + 13 x shorthands) of its declaration block.
+    pub(crate) applied: u64,
+    /// Selectors the strict parser found.
+    pub(crate) selectors: u64,
     /// Selectors by number of descendant combinators (0..=3).
     by_descendants: [u64; 4],
-    declarations: u64,
-    /// Weighted declarations of selectors that may match any element.
-    applied_any: u64,
-    /// Weighted declarations of `#id` selectors (match at most one element).
-    applied_id: u64,
+}
+
+fn count(b: &[u8], c: u8) -> u64 {
+    b.iter().filter(|&&x| x == c).count() as u64
+}
+
+/// Byte that may continue a CSS name (ASCII part of simplecss's `is_name_char`; any
+/// non-ASCII byte is treated as ending the name, which only over-counts).
+fn name_byte(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_' || c == b'-'
+}
+
+/// Occurrences of `font` / `marker` (ASCII case-insensitive) not followed by a name byte:
+/// an upper bound on declarations whose name is exactly `font` or `marker`.
+fn shorthands(b: &[u8]) -> u64 {
+    let mut n = 0u64;
+    for (i, &c) in b.iter().enumerate() {
+        let word: &[u8] = match c | 0x20 {
+            b'f' => b"font",
+            b'm' => b"marker",
+            _ => continue,
+        };
+        let rest = b.get(i..).unwrap_or_default();
+        if rest
+            .get(..word.len())
+            .is_some_and(|w| w.eq_ignore_ascii_case(word))
+            && !rest.get(word.len()).is_some_and(|&c| name_byte(c))
+        {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Plain value byte (outside strings, comments and parentheses).
+fn plain(c: u8) -> bool {
+    c >= 0x80
+        || c.is_ascii_alphanumeric()
+        || matches!(
+            c,
+            b' ' | b'\t'
+                | b'\r'
+                | b'\n'
+                | b'#'
+                | b'%'
+                | b'.'
+                | b','
+                | b'+'
+                | b'-'
+                | b'_'
+                | b'/'
+                | b':'
+                | b'='
+        )
 }
 
 struct Sel {
     descendants: u32,
-    id_only: bool,
 }
 
 struct P<'a> {
@@ -106,18 +182,34 @@ impl P<'_> {
         self.i > start
     }
 
-    fn comment(&mut self) -> Result<bool, ForgeError> {
+    /// A comment at the current position; with `no_braces`, one containing `{` or `}` is
+    /// refused (simplecss may count braces raw from inside a block or selector list).
+    fn comment(&mut self, no_braces: bool) -> Result<bool, ForgeError> {
         if !self.at(b"/*") {
             return Ok(false);
         }
         let rest = self.b.get(self.i + 2..).unwrap_or_default();
         let end = rest.windows(2).position(|w| w == b"*/").ok_or_else(too)?;
+        if no_braces
+            && rest
+                .get(..end)
+                .is_some_and(|body| body.iter().any(|&c| c == b'{' || c == b'}'))
+        {
+            return Err(too());
+        }
         self.i += 2 + end + 2;
         Ok(true)
     }
 
+    /// Whitespace and comments between statements.
     fn ws_comments(&mut self) -> Result<(), ForgeError> {
-        while self.ws() || self.comment()? {}
+        while self.ws() || self.comment(false)? {}
+        Ok(())
+    }
+
+    /// Whitespace and brace-free comments (inside blocks and selector lists).
+    fn gap(&mut self) -> Result<(), ForgeError> {
+        while self.ws() || self.comment(true)? {}
         Ok(())
     }
 
@@ -133,10 +225,7 @@ impl P<'_> {
         {
             return Err(too());
         }
-        while self
-            .peek()
-            .is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
-        {
+        while self.peek().is_some_and(name_byte) {
             self.i += 1;
         }
         Ok(self.b.get(start..self.i).unwrap_or_default())
@@ -172,21 +261,14 @@ impl P<'_> {
         Ok(())
     }
 
-    /// One compound selector; returns whether it is exactly `#ident`.
-    fn compound(&mut self) -> Result<bool, ForgeError> {
+    fn compound(&mut self) -> Result<(), ForgeError> {
         let mut simples = 0u32;
-        let mut id_only = false;
         loop {
             match self.peek() {
                 Some(b'*') => self.i += 1,
-                Some(b'.') => {
+                Some(b'.' | b'#') => {
                     self.i += 1;
                     self.ident()?;
-                }
-                Some(b'#') => {
-                    self.i += 1;
-                    self.ident()?;
-                    id_only = simples == 0;
                 }
                 Some(b':') => {
                     self.i += 1;
@@ -230,22 +312,28 @@ impl P<'_> {
                 _ => break,
             }
             simples += 1;
-            if simples > 1 {
-                id_only = false;
-            }
         }
         if simples == 0 {
             return Err(too());
         }
-        Ok(id_only)
+        Ok(())
     }
 
+    /// One selector, followed by its gap; stops at `,` or `{`.
     fn selector(&mut self) -> Result<Sel, ForgeError> {
         let mut combinators = 0u32;
         let mut descendants = 0u32;
-        let mut id_only = self.compound()?;
+        self.compound()?;
         loop {
             let spaced = self.ws();
+            if self.at(b"/*") {
+                // a comment ends the selector: only the gap before `,` or `{` may follow
+                self.gap()?;
+                if !matches!(self.peek(), Some(b',' | b'{')) {
+                    return Err(too());
+                }
+                break;
+            }
             match self.peek() {
                 Some(b'>' | b'+') => {
                     self.i += 1;
@@ -260,12 +348,8 @@ impl P<'_> {
                 return Err(too());
             }
             self.compound()?;
-            id_only = false;
         }
-        Ok(Sel {
-            descendants,
-            id_only,
-        })
+        Ok(Sel { descendants })
     }
 
     /// Skip a `@media` block exactly as simplecss 0.2.2 does: `consume_at_rule` skips the
@@ -307,15 +391,102 @@ impl P<'_> {
         }
     }
 
-    /// Declarations up to and including the closing `}`; returns (count, weighted).
-    fn declarations(&mut self) -> Result<(u64, u64), ForgeError> {
-        let (mut count, mut weighted) = (0u64, 0u64);
+    /// `( ... )` in a value. simplecss skips from `(` to the first `)` byte ignoring
+    /// everything (lib.rs:553-556), so the group may hold nothing that a string- or
+    /// brace-aware reading would end elsewhere: no `(`, quotes, `;`, braces, comments,
+    /// `*` or `!`. `url(` may hold one quoted string without `(`, `)`, `;`, braces or
+    /// quotes, so simplecss's `)` is still the closing one.
+    fn group(&mut self) -> Result<(), ForgeError> {
+        let before = self.b.get(..self.i).unwrap_or_default();
+        let is_url = before.len() >= 3
+            && before
+                .get(before.len() - 3..)
+                .is_some_and(|w| w.eq_ignore_ascii_case(b"url"))
+            && !before
+                .len()
+                .checked_sub(4)
+                .and_then(|k| before.get(k))
+                .is_some_and(|&c| name_byte(c));
+        self.i += 1; // `(`
+        if is_url {
+            let save = self.i;
+            self.ws();
+            if let Some(q @ (b'"' | b'\'')) = self.peek() {
+                self.i += 1;
+                let start = self.i;
+                loop {
+                    match self.peek() {
+                        Some(c) if c == q => break,
+                        Some(b'(' | b')' | b';' | b'{' | b'}' | b'"' | b'\'' | b'\n' | b'\r')
+                        | None => return Err(too()),
+                        Some(_) => self.i += 1,
+                    }
+                }
+                if self.i - start > MAX_QUOTED {
+                    return Err(too());
+                }
+                self.i += 1;
+                self.ws();
+                if self.peek() != Some(b')') {
+                    return Err(too());
+                }
+                self.i += 1;
+                return Ok(());
+            }
+            self.i = save;
+        }
         loop {
-            self.ws_comments()?;
+            match self.peek() {
+                Some(b')') => {
+                    self.i += 1;
+                    return Ok(());
+                }
+                Some(b'/') if self.at(b"/*") => return Err(too()),
+                Some(c) if plain(c) => self.i += 1,
+                _ => return Err(too()),
+            }
+        }
+    }
+
+    /// A declaration value, up to (not including) `;` or `}`.
+    fn value(&mut self) -> Result<(), ForgeError> {
+        loop {
+            match self.peek() {
+                Some(b';' | b'}') => return Ok(()),
+                Some(b'/') if self.at(b"/*") => {
+                    self.comment(true)?;
+                }
+                Some(b'"' | b'\'') => self.quoted(false)?,
+                Some(b'(') => self.group()?,
+                Some(b'!') => {
+                    // only a final `!important`: simplecss ends the value at any `!`
+                    // and starts a new declaration after it (lib.rs:470-487)
+                    self.i += 1;
+                    if !self.at(b"important") {
+                        return Err(too());
+                    }
+                    self.i += b"important".len();
+                    self.gap()?;
+                    return match self.peek() {
+                        Some(b';' | b'}') => Ok(()),
+                        _ => Err(too()),
+                    };
+                }
+                Some(c) if plain(c) => self.i += 1,
+                // `*` (IE hack: simplecss starts a new declaration), `)`, `{`, end, ...
+                _ => return Err(too()),
+            }
+        }
+    }
+
+    /// Declarations up to and including the closing `}`.
+    fn declarations(&mut self) -> Result<(), ForgeError> {
+        loop {
+            self.gap()?;
             match self.peek() {
                 Some(b'}') => {
                     self.i += 1;
-                    return Ok((count, weighted));
+                    return Ok(());
                 }
                 Some(b';') => {
                     self.i += 1;
@@ -324,65 +495,42 @@ impl P<'_> {
                 None => return Err(too()),
                 _ => {}
             }
-            let prop = self.ident()?.to_ascii_lowercase();
-            self.ws_comments()?;
+            self.ident()?;
+            self.gap()?;
             if self.peek() != Some(b':') {
                 return Err(too());
             }
             self.i += 1;
-            loop {
-                match self.peek() {
-                    Some(b';' | b'}') => break,
-                    Some(b'"' | b'\'') => self.quoted(false)?,
-                    Some(b'/') if self.at(b"/*") => return Err(too()),
-                    Some(c)
-                        if c.is_ascii_alphanumeric()
-                            || matches!(
-                                c,
-                                b' ' | b'\t'
-                                    | b'\r'
-                                    | b'\n'
-                                    | b'#'
-                                    | b'%'
-                                    | b'.'
-                                    | b','
-                                    | b'('
-                                    | b')'
-                                    | b'+'
-                                    | b'-'
-                                    | b'_'
-                                    | b'/'
-                                    | b'!'
-                                    | b':'
-                                    | b'*'
-                                    | b'='
-                            ) =>
-                    {
-                        self.i += 1
-                    }
-                    _ => return Err(too()),
-                }
-            }
-            count += 1;
-            weighted += match prop.as_slice() {
-                b"font" | b"font-variant" | b"marker" => SHORTHAND_WEIGHT,
-                _ => 1,
-            };
-            if count > MAX_DECLARATIONS {
-                return Err(too());
-            }
+            self.value()?;
         }
     }
 }
 
-/// Parse one `<style>` text strictly and add its statistics to `st`.
+/// Bound one `<style>` text, parse it strictly, and add its statistics to `st`.
 pub(crate) fn scan(text: &str, st: &mut CssStats) -> Result<(), ForgeError> {
     let b = text.as_bytes();
-    if b.iter()
-        .any(|&c| c >= 0x80 || c == b'\\' || c == b'<' || c == 0)
+    if b.iter().any(|&c| c == b'\\' || c == b'<' || c == 0) {
+        return Err(too());
+    }
+    // 1. byte-level bounds, independent of how anything parses
+    let (mut colons, mut separators) = (0u64, 1u64);
+    for &c in b {
+        match c {
+            b':' => colons += 1,
+            b',' | b'{' => separators += 1,
+            _ => {}
+        }
+    }
+    st.colons = st.colons.saturating_add(colons);
+    st.selector_bound = st.selector_bound.saturating_add(separators);
+    if st.colons > MAX_COLONS
+        || st.selector_bound > MAX_SELECTOR_BOUND
+        || st.colons.saturating_mul(st.selector_bound) > MAX_CLONED_DECLARATIONS
     {
         return Err(too());
     }
+    st.shorthands = st.shorthands.saturating_add(shorthands(b));
+    // 2. strict grammar
     let mut p = P { b, i: 0 };
     loop {
         p.ws_comments()?;
@@ -428,45 +576,42 @@ pub(crate) fn scan(text: &str, st: &mut CssStats) -> Result<(), ForgeError> {
             match p.peek() {
                 Some(b',') => {
                     p.i += 1;
-                    p.ws();
+                    p.gap()?;
                 }
                 Some(b'{') => break,
                 _ => return Err(too()),
             }
         }
         p.i += 1;
-        let (count, weighted) = p.declarations()?;
+        let start = p.i;
+        p.declarations()?;
+        let block = b.get(start..p.i).unwrap_or_default();
+        let weight =
+            count(block, b':').saturating_add(SHORTHAND_EXTRA.saturating_mul(shorthands(block)));
         let n = sels.len() as u64;
         st.selectors = st.selectors.saturating_add(n);
-        st.declarations = st.declarations.saturating_add(count);
-        if st.selectors > MAX_SELECTORS
-            || st.declarations > MAX_DECLARATIONS
-            || count.saturating_mul(n) > MAX_CLONED_DECLARATIONS
-        {
+        st.applied = st.applied.saturating_add(n.saturating_mul(weight));
+        if st.selectors > MAX_SELECTORS {
             return Err(too());
         }
         for s in sels {
             if let Some(k) = st.by_descendants.get_mut(s.descendants as usize) {
                 *k = k.saturating_add(1);
             }
-            if s.id_only {
-                st.applied_id = st.applied_id.saturating_add(weighted);
-            } else {
-                st.applied_any = st.applied_any.saturating_add(weighted);
-            }
         }
     }
     Ok(())
 }
 
-/// Document-level caps once every sheet has been scanned.
+/// Document-level caps once every sheet has been scanned. Every declaration is assumed
+/// to apply to every element (no selector is trusted to match fewer).
 pub(crate) fn check(st: &CssStats, elements: u64, depth_hist: &[u64]) -> Result<(), ForgeError> {
+    let bytes_weighted = st
+        .colons
+        .saturating_add(SHORTHAND_EXTRA.saturating_mul(st.shorthands));
     if st.selectors.saturating_mul(elements) > MAX_SELECTOR_MATCHES
-        || st
-            .applied_any
-            .saturating_mul(elements)
-            .saturating_add(st.applied_id)
-            > MAX_DECLARATION_APPLICATIONS
+        || bytes_weighted.saturating_mul(elements) > MAX_DECLARATION_APPLICATIONS
+        || st.applied.saturating_mul(elements) > MAX_DECLARATION_APPLICATIONS
     {
         return Err(too());
     }
@@ -477,19 +622,23 @@ pub(crate) fn check(st: &CssStats, elements: u64, depth_hist: &[u64]) -> Result<
         _ => d * (d - 1.0) * (d - 2.0) / 6.0,
     };
     let mut work = 0.0f64;
-    for (k, &count) in st.by_descendants.iter().enumerate() {
-        if count == 0 {
+    for (k, &n) in st.by_descendants.iter().enumerate() {
+        if n == 0 {
             continue;
         }
         let per_selector: f64 = depth_hist
             .iter()
             .enumerate()
-            .map(|(d, &n)| n as f64 * choose(d as f64, k).max(1.0))
+            .map(|(d, &e)| e as f64 * choose(d as f64, k).max(1.0))
             .sum();
-        work += count as f64 * per_selector;
+        work += n as f64 * per_selector;
     }
     if work > MAX_DESCENDANT_WORK {
         return Err(too());
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "css_differential.rs"]
+mod differential;

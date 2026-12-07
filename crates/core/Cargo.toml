@@ -23,3 +23,6 @@ flate2 = "1"
 serde_json = "1"
 # Differential tests (probe vs usvg size rules); same version resvg uses.
 usvg = { version = "=0.45.1", default-features = false }
+# Differential test of the style-sheet bounds (src/css_differential.rs); the exact
+# version usvg 0.45.1 uses.
+simplecss = "=0.2.2"

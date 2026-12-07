@@ -1330,13 +1330,6 @@ fn svg_css_declaration_work_is_bounded() {
         "a:b;".repeat(60_000)
     );
     svg_fast_err("list clone", clone, Options::default(), STYLE_TOO);
-    // a list of 100 selectors sharing 2000 declarations is 2e5 cloned declarations
-    let clone2 = format!(
-        "{SVG_H}<style>{}g{{{}}}</style><g/></svg>",
-        "g,".repeat(99),
-        "a:b;".repeat(2000)
-    );
-    svg_fast_err("list clone 2", clone2, Options::default(), STYLE_TOO);
 }
 
 const ILLUSTRATOR: &str = r##"<?xml version="1.0" encoding="UTF-8"?>
@@ -1605,4 +1598,267 @@ fn svg_css_media_blocks_are_skipped_like_simplecss() {
     );
     let img = prepare(nested.as_bytes(), &Options::default(), &lim()).unwrap();
     assert_eq!(img.get_pixel(5, 5).0, [0, 255, 0, 255]);
+}
+
+// ---- fix round 4: byte-level declaration bounds and strict value grammar ----
+
+#[test]
+fn svg_css_value_desync_reproducers_are_refused_fast() {
+    for (name, src) in fixtures::value_desync_reproducers() {
+        // best of three, so other tests running in parallel do not make this flaky
+        let mut best = Duration::MAX;
+        for _ in 0..3 {
+            let (r, took) = on_small_stack(src.clone().into_bytes());
+            assert_eq!(r.err(), Some(ForgeError::Corrupt(STYLE_TOO)), "{name}");
+            best = best.min(took);
+        }
+        assert!(best < Duration::from_millis(50), "{name}: {best:?}");
+    }
+}
+
+/// Caps that hold whatever simplecss makes of the declarations: ':' bytes, selector
+/// bound (',' + '{' + 1), their product, and declarations x selectors x elements.
+#[test]
+fn svg_css_byte_level_caps() {
+    let doc = |style: String, elems: usize| {
+        format!(
+            "{SVG_H}<style>{style}</style>{}</svg>",
+            "<g/>".repeat(elems)
+        )
+    };
+    // more than 4000 ':' bytes, even on a single element
+    svg_fast_err(
+        "4001 declarations",
+        doc(format!("g{{{}}}", "a:b;".repeat(4001)), 1),
+        Options::default(),
+        STYLE_TOO,
+    );
+    // ':' inside comments and @media bodies count too (conservative)
+    svg_fast_err(
+        "colons in comments",
+        doc(format!("/*{}*/g{{fill:red}}", ":".repeat(4001)), 1),
+        Options::default(),
+        STYLE_TOO,
+    );
+    // more than 2000 for ',' + '{' + 1
+    svg_fast_err(
+        "selector bound",
+        doc(format!("{}g{{fill:red}}", "g,".repeat(2000)), 1),
+        Options::default(),
+        STYLE_TOO,
+    );
+    // within both caps, but 601 selectors x 2000 declarations would be cloned
+    svg_fast_err(
+        "list clone",
+        doc(
+            format!("{}g{{{}}}", "g,".repeat(599), "a:b;".repeat(2000)),
+            1,
+        ),
+        Options::default(),
+        STYLE_TOO,
+    );
+    // every declaration of every selector may apply to every element: 900 selectors x
+    // 1000 declarations x 9000 elements (each byte-level cap alone would allow it)
+    svg_fast_err(
+        "selector multiplicity",
+        doc(
+            format!("{}*{{{}}}", "*,".repeat(899), "fill:red;".repeat(1000)),
+            9000,
+        ),
+        Options::default(),
+        STYLE_TOO,
+    );
+    // `font` and `marker` shorthands weigh 14 (usvg expands them)
+    svg_fast_err(
+        "font shorthands",
+        doc(format!("*{{{}}}", "font:1px a;".repeat(400)), 2000),
+        Options::default(),
+        STYLE_TOO,
+    );
+    svg_fast_err(
+        "marker shorthands",
+        doc(format!("*{{{}}}", "marker:none;".repeat(400)), 2000),
+        Options::default(),
+        STYLE_TOO,
+    );
+    // the same number of longhands is fine
+    svg_renders(
+        "font longhands",
+        doc(format!("*{{{}}}", "font-size:1px;".repeat(400)), 2000),
+        Options::default(),
+    );
+}
+
+#[test]
+fn svg_css_strict_value_grammar_refusals() {
+    for (name, sheet) in [
+        ("star in value", ".a{fill:red *x:y}"),
+        ("star in calc", ".a{width:calc(2*3)}"),
+        ("bare bang", ".a{fill:red!}"),
+        ("bang word", ".a{fill:red !imp}"),
+        ("bang twice", ".a{fill:red !important !important}"),
+        ("bang then value", ".a{fill:red !important blue}"),
+        ("upper important", ".a{fill:red !IMPORTANT}"),
+        ("nested parens", ".a{fill:f(g(1))}"),
+        ("quote in function", ".a{fill:f(\"x\")}"),
+        ("quote with paren in url", ".a{fill:url(\"a)\")}"),
+        ("unclosed url string", ".a{fill:url(\"#g)}"),
+        ("two strings in url", ".a{fill:url(\"#g\" \"x\")}"),
+        ("semicolon in function", ".a{fill:f(;)}"),
+        ("brace in function", ".a{a:f(}#i{b:c);fill:red}"),
+        ("unclosed function", ".a{fill:f(1}"),
+        ("stray paren", ".a{fill:red)}"),
+        ("comment in function", ".a{fill:f(/**/)}"),
+        ("brace in value comment", ".a{fill:% /* } */ }"),
+        ("brace in gap comment", "rect:last-child /* { */ {fill:red}"),
+        ("comment inside selector", ".a /**/ .b{fill:red}"),
+        ("escape", ".\\31 a{fill:red}"),
+        ("charset", "@charset \"UTF-8\"; .a{fill:red}"),
+        ("functional pseudo", "rect:nth-child(2){fill:red}"),
+        ("tilde", ".a ~ .b{fill:red}"),
+        ("attribute tilde", "[class~=a]{fill:red}"),
+        ("cdo", "&lt;!-- .a{fill:red} --&gt;"),
+        ("non-ascii selector", ".\u{1b0}u{fill:red}"),
+        ("ie hack name", ".a{*zoom:1;fill:red}"),
+    ] {
+        let start = Instant::now();
+        let r = prepare(css_deep(sheet, 3).as_bytes(), &Options::default(), &lim());
+        assert_eq!(r.err(), Some(ForgeError::Corrupt(STYLE_TOO)), "{name}");
+        assert!(start.elapsed() < Duration::from_secs(2), "{name}");
+    }
+}
+
+/// Real-world sheets that must keep rendering (Vietnamese and CJK exports included).
+#[test]
+fn svg_css_real_world_sheets_still_render() {
+    let img = svg_renders(
+        "illustrator.svg",
+        include_str!("data/illustrator.svg").to_string(),
+        Options::default(),
+    );
+    assert_eq!(img.get_pixel(400, 600).0, [0x1d, 0x1d, 0x1b, 255]);
+    let inkscape = include_str!("data/inkscape.svg");
+    assert!(inkscape.contains("@media print"));
+    svg_renders("inkscape.svg", inkscape.to_string(), Options::default());
+    svg_renders(
+        "figma.svg",
+        include_str!("data/figma.svg").to_string(),
+        Options::default(),
+    );
+    let small = Options {
+        svg_width: Some(200),
+        ..Options::default()
+    };
+    // Affinity-style: 400 class rules of one declaration, 5000 elements
+    let mut sheet = String::new();
+    for i in 0..400 {
+        sheet.push_str(&format!(".st{i}{{fill:#{:06X};}}", i * 1234 % 0xFF_FFFF));
+    }
+    let mut body = String::new();
+    for i in 0..5000 {
+        body.push_str(&format!(
+            "<rect class=\"st{}\" x=\"{}\" y=\"{}\" width=\"1\" height=\"2\"/>",
+            i % 400,
+            i % 100,
+            (i / 100) * 2
+        ));
+    }
+    svg_renders(
+        "affinity",
+        format!("{SVG_H}<style>{sheet}</style>{body}</svg>"),
+        small.clone(),
+    );
+    const R: &str = "<rect class=\"a\" width=\"50\" height=\"100\"/><rect class=\"b\" x=\"50\" width=\"50\" height=\"100\"/><text class=\"t\" x=\"5\" y=\"90\">Hi</text>";
+    let grad = "<linearGradient id=\"g\"><stop offset=\"0\" stop-color=\"#00ff00\"/><stop offset=\"1\" stop-color=\"#00ff00\"/></linearGradient>";
+    let b64: String = {
+        let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut seed = 0x2545_F491u32;
+        (0..200_000)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                alphabet[seed as usize % 64] as char
+            })
+            .collect()
+    };
+    let cases: Vec<(&str, String, Option<[u8; 4]>)> = vec![
+        (
+            "sketch",
+            "<defs><style>.a { fill: #D8D8D8; stroke: #979797; } .b{fill-rule:evenodd}</style></defs>".into(),
+            Some([0xD8, 0xD8, 0xD8, 255]),
+        ),
+        (
+            "xd",
+            "<defs><style>.a{fill:#fff;}.b{fill:none;stroke:#707070;stroke-width:2px;}.t{font-size:12px;font-family:SegoeUI, Segoe UI;}</style></defs>".into(),
+            Some([255, 255, 255, 255]),
+        ),
+        (
+            "svgo",
+            "<style>.a{fill:red}.b{fill:#00f;opacity:.5}</style>".into(),
+            Some([255, 0, 0, 255]),
+        ),
+        (
+            "open sans",
+            "<style>.t{font-family:'Open Sans', sans-serif;font-weight:700}.a{fill:red}</style>".into(),
+            Some([255, 0, 0, 255]),
+        ),
+        (
+            "font shorthand",
+            "<style>.t{font:italic bold 12px/30px Georgia, serif}.a{fill:red}</style>".into(),
+            Some([255, 0, 0, 255]),
+        ),
+        (
+            "rgba and hsl",
+            "<style>.a{fill:rgba(255,0,0,1);stroke:hsl(120,50%,50%)}</style>".into(),
+            Some([255, 0, 0, 255]),
+        ),
+        (
+            "important",
+            "<style>.a{fill:red !important}.a{fill:blue}</style>".into(),
+            Some([255, 0, 0, 255]),
+        ),
+        (
+            "font-face with a 200 KB data uri",
+            format!("<style>@font-face{{font-family:\"X\";src:url(data:font/woff2;base64,{b64}) format(\"woff2\")}}.t{{font-family:X}}.a{{fill:red}}</style>"),
+            Some([255, 0, 0, 255]),
+        ),
+        (
+            "vietnamese comments and font",
+            "<style>/* M\u{e0}u ch\u{1ee7} \u{111}\u{1ea1}o \u{2013} ti\u{ea}u \u{111}\u{1ec1} */\n.t{font-family:'Be Vietnam Pro', Roboto; font-size:14px}\n.a{fill:#ff0000 /* \u{111}\u{1ecf} */}</style>".into(),
+            Some([255, 0, 0, 255]),
+        ),
+        (
+            "cjk font name",
+            "<style>.t{font-family:\"\u{5fae}\u{8f6f}\u{96c5}\u{9ed1}\", \u{5b8b}\u{4f53}}.a{fill:red}</style>".into(),
+            Some([255, 0, 0, 255]),
+        ),
+        (
+            "comments between selector and brace",
+            "<style>.a /* x */ {fill:red} .b/*y*/, /* z */ .c {fill:blue}</style>".into(),
+            Some([255, 0, 0, 255]),
+        ),
+        (
+            "fill url",
+            format!("<defs>{grad}<style>.a{{fill:url(#g)}}</style></defs>"),
+            Some([0, 255, 0, 255]),
+        ),
+        (
+            "fill quoted url",
+            format!("<defs>{grad}<style>.a{{fill:url(\"#g\")}} .b{{fill:url( '#g' )}}</style></defs>"),
+            Some([0, 255, 0, 255]),
+        ),
+        (
+            "media dark",
+            "<style>.a{fill:red}@media (prefers-color-scheme: dark){.a{fill:blue}}</style>".into(),
+            Some([255, 0, 0, 255]),
+        ),
+    ];
+    for (name, style, expect) in cases {
+        let src = format!("{SVG_H}{style}{R}</svg>");
+        let img = svg_renders(name, src, small.clone());
+        if let Some(px) = expect {
+            assert_eq!(img.get_pixel(20, 100).0, px, "{name}");
+        }
+    }
 }

@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg id="Layer_1" data-name="Layer 1" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 512 512">
+  <defs>
+    <style>
+      .cls-1 {
+        fill: url(#linear-gradient);
+      }
+
+      .cls-2, .cls-3 {
+        fill: #fff;
+      }
+
+      .cls-4 {
+        fill: #1d1d1b;
+      }
+
+      .cls-3 {
+        opacity: .5;
+      }
+
+      .cls-5 {
+        fill: none;
+        stroke: #e30613;
+        stroke-miterlimit: 10;
+        stroke-width: 4px;
+      }
+
+      .cls-6 {
+        clip-path: url(#clippath);
+      }
+    </style>
+    <clipPath id="clippath">
+      <rect class="cls-2" x="32" y="32" width="448" height="448" rx="64" ry="64"/>
+    </clipPath>
+    <linearGradient id="linear-gradient" x1="0" y1="256" x2="512" y2="256" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#009fe3"/>
+      <stop offset=".5" stop-color="#312783"/>
+      <stop offset="1" stop-color="#e6007e"/>
+    </linearGradient>
+  </defs>
+  <g class="cls-6">
+    <rect class="cls-1" width="512" height="512"/>
+    <circle class="cls-3" cx="256" cy="256" r="160"/>
+    <path class="cls-4" d="M176,176h160v160h-160z"/>
+    <path class="cls-5" d="M64,448L448,64"/>
+  </g>
+</svg>

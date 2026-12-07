@@ -249,3 +249,24 @@ fn measure_4000x3000_jpeg_to_png() {
     // decoded RGB8 (36 MB) + RGBA8 (48 MB) + PNG output; anything near 2x of that is a regression
     assert!(m.peak < 160 * MIB, "peak {}", m.peak);
 }
+
+/// The round-3 re-review reproducers (declaration-value desync) are refused by the
+/// pre-pass: no usvg tree, no cloned declaration lists.
+#[test]
+fn css_value_desync_reproducers_are_refused_with_small_peak() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for (name, svg) in fixtures::value_desync_reproducers() {
+        let mut best = Duration::MAX;
+        for _ in 0..3 {
+            let m = measure(svg.as_bytes(), Format::Png);
+            assert_eq!(
+                m.result,
+                Err(ForgeError::Corrupt("svg stylesheet too complex")),
+                "{name}"
+            );
+            assert!(m.peak < 16 * MIB, "{name}: peak {} bytes", m.peak);
+            best = best.min(m.took);
+        }
+        assert!(best < Duration::from_millis(50), "{name}: {best:?}");
+    }
+}
