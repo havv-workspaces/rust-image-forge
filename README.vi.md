@@ -22,8 +22,8 @@ Công cụ chuyển đổi ảnh miễn phí chạy ngay trong trình duyệt: l
 - Tệp SVG tối đa 2 MiB.
 - Bảng CSS phải dùng tập con ở trên, tối đa 4000 khai báo và 2000 bộ chọn.
 - Trình vẽ sao chép thuộc tính, giá trị khai báo và văn bản vào từng thể hiện phần tử, và mỗi bản sao `<use>` là thêm một thể hiện. Bộ nhớ cho phần này bị giới hạn ở 200 MiB: khoảng 85 byte mỗi thuộc tính, cộng với mọi giá trị khai báo từ bảng CSS và thuộc tính `style`. `font` tính như 14 khai báo; `marker` tính như 3, và giá trị của nó bị chép 3 lần. Một số tệp xuất lớn bị từ chối vì giới hạn này, ví dụ 1000 class x 2 khai báo trên 3000 path, hoặc một bản đồ 20.000 phần tử với 200 class x 3 khai báo.
-- Tham chiếu `href` và `url(#...)` được đọc đúng như trình vẽ đọc (id có thể kết thúc bằng tab hoặc dấu cách không ngắt), và mọi bản sao chúng tạo ra đều được tính.
-- Văn bản không được vẽ. Tài liệu bị từ chối khi văn bản, tính cả các bản sao `<use>` và `<tref>`, vượt quá 2 MiB, hoặc khi có hơn 1000 bản sao `<tref>`.
+- Tham chiếu `href` và `url(#...)` được phân tích theo đúng ngữ pháp của trình vẽ (id có thể kết thúc bằng tab hoặc dấu cách không ngắt), và mọi bản sao chúng tạo ra đều được tính. Một số tài liệu bị từ chối vì quá phức tạp, do trình vẽ có thể phân giải liên kết của chúng theo cách khác: giá trị `id` trùng nhau, thuộc tính `id` hoặc `href` có namespace (như `xml:id` hay `s:href`; `xlink:href` thì không sao), và `url (...)` có khoảng trắng trước dấu ngoặc.
+- Văn bản không được vẽ. Tài liệu bị từ chối khi văn bản bên trong các phần tử `<text>`, tính cả các bản sao `<use>` và `<tref>`, vượt quá 2 MiB, hoặc khi có hơn 1000 bản sao `<tref>`.
 - Dữ liệu path tối đa khoảng 5 triệu đỉnh, tính cả các bản sao `<use>`.
 - Các lần vẽ qua được mọi bước kiểm tra nhưng vẫn quá nặng có thể bị bộ giám sát (watchdog) của ứng dụng ngắt.
 - Trong mọi trường hợp, ứng dụng hiển thị một thông báo lỗi rõ ràng thay vì bị treo.

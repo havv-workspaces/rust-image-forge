@@ -2000,3 +2000,84 @@ fn svg_round6_controls_render() {
     let img = svg_renders("font list", fonts, Options::default());
     assert_eq!(img.get_pixel(500, 500).0, [0, 255, 0, 255]);
 }
+
+// ---- close-out: id maps, namespaced links, `url (...)`, text outside `<text>` ----
+
+#[test]
+fn svg_closeout_reproducers_are_refused_in_the_pre_pass() {
+    for (name, src) in fixtures::closeout_reproducers() {
+        let mut best = Duration::MAX;
+        for _ in 0..3 {
+            let (r, took) = on_small_stack(src.clone().into_bytes());
+            assert_eq!(
+                r.err(),
+                Some(ForgeError::Corrupt("svg too complex")),
+                "{name}"
+            );
+            best = best.min(took);
+        }
+        // the 50 ms bound is asserted in pipeline_alloc.rs (tests run one at a time)
+        assert!(best < Duration::from_millis(250), "{name}: {best:?}");
+    }
+}
+
+#[test]
+fn svg_closeout_controls_render() {
+    let small = Options {
+        svg_width: Some(256),
+        ..Options::default()
+    };
+    // 1000-symbol icon set, 100 of them used
+    let sym: String = (0..1000)
+        .map(|i| format!("<symbol id=\"i{i}\" viewBox=\"0 0 24 24\"><path d=\"M{} 2l10 10-10 10z\"/><path d=\"M2 2h20v2H2z\"/></symbol>", i % 20))
+        .collect();
+    let uses: String = (0..1000)
+        .step_by(10)
+        .map(|i| {
+            format!(
+                "<use xlink:href=\"#i{i}\" x=\"{}\" y=\"{}\" width=\"24\" height=\"24\"/>",
+                i % 40 * 25,
+                i / 40 * 25
+            )
+        })
+        .collect();
+    svg_renders(
+        "1000 symbols",
+        format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" viewBox=\"0 0 1000 1000\"><defs>{sym}</defs>{uses}</svg>"
+        ),
+        small.clone(),
+    );
+    // a chart with 500 text labels (Vietnamese)
+    let labels: String = (0..500)
+        .map(|i| format!("<text x=\"{}\" y=\"{}\" font-family=\"Arial, sans-serif\" font-size=\"10\">Nh\u{e3}n {i}: Gi\u{e1} tr\u{1ecb} {}.5</text>", i % 20 * 50, i / 20 * 40, i * 3))
+        .collect();
+    let bars: String = (0..500)
+        .map(|i| {
+            format!(
+                "<rect x=\"{}\" y=\"{}\" width=\"40\" height=\"{}\" fill=\"#4a90d9\"/>",
+                i % 20 * 50,
+                1000 - i % 37 * 20,
+                i % 37 * 20
+            )
+        })
+        .collect();
+    svg_renders(
+        "chart with 500 labels",
+        format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1000 1000\"><style>text{{font-weight:bold}}</style>{bars}{labels}</svg>"
+        ),
+        small.clone(),
+    );
+    // Inkscape text with xml:space="preserve", reused once; xlink:href on a gradient
+    let lines: String = (0..200)
+        .map(|i| format!("\n      <tspan sodipodi:role=\"line\" x=\"10\" y=\"{}\" id=\"tspan{i}\" style=\"font-size:8px\">Line {i} of the description</tspan>", i * 10))
+        .collect();
+    let ink = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" xmlns:sodipodi=\"http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd\" viewBox=\"0 0 100 100\">\n  <defs><linearGradient id=\"a\"><stop stop-color=\"#00ff00\"/></linearGradient><linearGradient id=\"b\" xlink:href=\"#a\"/></defs>\n  <rect width=\"100\" height=\"100\" fill=\"url(#b)\"/>\n  <g id=\"layer1\">\n    <text xml:space=\"preserve\" id=\"t1\" style=\"font-size:8px\">{lines}\n    </text>\n  </g>\n  <use xlink:href=\"#t1\" x=\"50\"/>\n</svg>"
+    );
+    let img = svg_renders("inkscape text reuse", ink, small.clone());
+    assert_eq!(img.get_pixel(128, 128).0, [0, 255, 0, 255]);
+    // pretty-printed group reused 600 times
+    svg_renders("pretty group x 600", fixtures::pretty_group_use(), small);
+}

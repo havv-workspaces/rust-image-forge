@@ -300,10 +300,11 @@ fn url_ids(v: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-/// Text bytes of an element's own text children (usvg copies text under `<text>`; text
-/// elsewhere is charged too, except style sheets and scripts, which it never copies).
-fn own_text(n: roxmltree::Node) -> u64 {
-    if matches!(n.tag_name().name(), "style" | "script") {
+/// Text bytes of an element's own text children. usvg copies text only inside `<text>`
+/// (svgtree text.rs); `parse_xml_node` drops text nodes everywhere else, so text outside
+/// a `<text>` element (pretty-printing whitespace, `<title>`, ...) is not charged.
+fn own_text(n: roxmltree::Node, inside_text: bool) -> u64 {
+    if !inside_text || matches!(n.tag_name().name(), "style" | "script") {
         return 0;
     }
     n.children()
@@ -321,6 +322,43 @@ fn path_vertices(n: roxmltree::Node) -> u64 {
         .map(str::len)
         .sum::<usize>();
     (len / 2) as u64
+}
+
+/// `url` followed by whitespace before `(`: svgtypes' filter-list parser accepts it
+/// (filter_functions.rs reads the name, skips spaces, then wants `(`), but the reference
+/// scan looks for `url(`, so it is refused. svgtypes matches `url` case-sensitively.
+fn spaced_url(v: &str) -> bool {
+    let b = v.as_bytes();
+    v.match_indices("url").any(|(i, _)| {
+        let after = skip_svg_spaces(b, i + 3);
+        after > i + 3 && b.get(after) == Some(&b'(')
+    })
+}
+
+/// Links other than `<use>` and `<tref>` go through usvg's svgtree id map, which is
+/// last-wins, counts `xml:id`/`xlink:id`/`svg:id`, and reads `href` in any namespace
+/// (parse.rs:117-123, 230-245). Rather than mirror it, documents where the two maps
+/// could differ are refused: a namespaced `id`, an `href` in a namespace other than
+/// XLink, or the same `id` on two elements. `url (...)` with whitespace is refused too.
+fn check_ids_and_links<'a>(
+    n: roxmltree::Node<'a, '_>,
+    seen: &mut std::collections::HashSet<&'a str>,
+) -> Result<(), ForgeError> {
+    for a in n.attributes() {
+        let namespaced = a.namespace().is_some();
+        if (a.name() == "id" && namespaced)
+            || (a.name() == "href" && namespaced && a.namespace() != Some(XLINK_NS))
+            || spaced_url(a.value())
+        {
+            return Err(corrupt("svg too complex"));
+        }
+    }
+    if let Some(id) = n.attribute("id")
+        && !seen.insert(id)
+    {
+        return Err(corrupt("svg too complex"));
+    }
+    Ok(())
 }
 
 /// Costs of the parse that are not style-sheet costs, over all element instances.
@@ -386,6 +424,9 @@ fn check_references(doc: &roxmltree::Document) -> Result<(), ForgeError> {
     // per node, what one parse of the element itself costs (children not included)
     let mut own = vec![crate::css::Parsed::default(); nodes.len()];
     let mut trefs: Vec<(usize, &str)> = Vec::new();
+    // elements inside a `<text>` (only their text is copied by usvg)
+    let mut in_text = vec![false; nodes.len()];
+    let mut seen_ids = std::collections::HashSet::new();
     for (i, n) in nodes.iter().enumerate() {
         if let Some(slot) = index.get_mut(n.id().get_usize()) {
             *slot = i;
@@ -413,7 +454,17 @@ fn check_references(doc: &roxmltree::Document) -> Result<(), ForgeError> {
         elements = elements.saturating_add(1);
         vertices = vertices.saturating_add(vertex_bound(*n));
         let mut weight = crate::css::Parsed::element(n.attributes().count(), n.attribute("style"));
-        let text = own_text(*n);
+        check_ids_and_links(*n, &mut seen_ids)?;
+        let inside_text = n.tag_name().name() == "text"
+            || n.parent()
+                .and_then(|p| index.get(p.id().get_usize()))
+                .and_then(|&pi| in_text.get(pi))
+                .copied()
+                .unwrap_or(false);
+        if let Some(slot) = in_text.get_mut(i) {
+            *slot = inside_text;
+        }
+        let text = own_text(*n, inside_text);
         weight.text = text;
         weight.bytes = weight.bytes.saturating_add(text);
         weight.vertices = path_vertices(*n);
@@ -430,7 +481,9 @@ fn check_references(doc: &roxmltree::Document) -> Result<(), ForgeError> {
             *slot = weight;
         }
         if let Some(id) = n.attribute("id") {
-            ids.entry(id).or_insert(i); // first wins, as in usvg
+            // ids are unique here (`check_ids_and_links`), so this map agrees with both of
+            // usvg's: first-wins `id_map` for `<use>`/`<tref>` and the svgtree map
+            ids.entry(id).or_insert(i);
         }
         match n.tag_name().name() {
             "use" => uses = uses.saturating_add(1),
@@ -447,6 +500,9 @@ fn check_references(doc: &roxmltree::Document) -> Result<(), ForgeError> {
                         return Err(corrupt("svg stylesheet too complex"));
                     }
                     if let Some(t) = first {
+                        if spaced_url(t) {
+                            return Err(corrupt("svg too complex"));
+                        }
                         style_bytes = style_bytes.saturating_add(t.len());
                         if style_bytes > MAX_STYLE_BYTES {
                             return Err(corrupt("svg stylesheet too complex"));

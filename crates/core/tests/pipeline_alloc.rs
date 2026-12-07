@@ -343,3 +343,32 @@ fn round6_reproducers_are_refused_with_small_peak() {
         assert!(best < Duration::from_millis(50), "{name}: {best:?}");
     }
 }
+
+/// Close-out reproducers are refused in the pre-pass; whitespace between elements of a
+/// reused group is not charged as text, so the pretty-printed group renders.
+#[test]
+fn closeout_reproducers_peak_and_pretty_group() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for (name, svg) in fixtures::closeout_reproducers() {
+        let mut best = Duration::MAX;
+        for _ in 0..3 {
+            let m = measure(svg.as_bytes(), Format::Png);
+            assert_eq!(
+                m.result,
+                Err(ForgeError::Corrupt("svg too complex")),
+                "{name}"
+            );
+            assert!(m.peak < 24 * MIB, "{name}: peak {} bytes", m.peak);
+            best = best.min(m.took);
+        }
+        assert!(best < Duration::from_millis(50), "{name}: {best:?}");
+    }
+    let m = measure(fixtures::pretty_group_use().as_bytes(), Format::Png);
+    assert!(m.result.is_ok(), "{:?}", m.result.err());
+    assert!(m.peak < 160 * MIB, "pretty group: peak {} bytes", m.peak);
+    eprintln!(
+        "pretty group: peak {:.1} MiB, {:?}",
+        m.peak as f64 / MIB as f64,
+        m.took
+    );
+}

@@ -947,3 +947,135 @@ pub fn icon_sprite(with_style: bool) -> String {
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1000 1000\">{style}<defs>{sym}</defs>{uses}</svg>"
     )
 }
+
+/// Close-out reproducers (round-6 re-review), scaled down: links whose target usvg's
+/// svgtree id map resolves differently from the pre-pass (duplicate ids, `xml:id`,
+/// `xlink:id`, an unknown element holding the id first, namespaced `href`) and `url (...)`
+/// with whitespace in filter lists. All must be refused with "svg too complex".
+pub fn closeout_reproducers() -> Vec<(&'static str, String)> {
+    let h = "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:s=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" viewBox=\"0 0 1000 1000\">";
+    let marker_body = "<rect width=\"1\" height=\"1\"/>".repeat(50);
+    let path = |attr: &str| {
+        format!(
+            "<path d=\"M0 0{}\" stroke=\"black\" {attr}/>",
+            "h1".repeat(2000)
+        )
+    };
+    let rects = |attr: &str| {
+        (0..400)
+            .map(|i| {
+                format!(
+                    "<rect x=\"{}\" y=\"{}\" width=\"10\" height=\"10\" {attr}/>",
+                    i % 100 * 10,
+                    i / 100 * 10
+                )
+            })
+            .collect::<String>()
+    };
+    let body = "<rect width=\"1\" height=\"1\"/>".repeat(100);
+    let fe = format!(
+        "<defs><g id=\"g\">{body}</g><filter id=\"f\"><feImage href=\"#g\"/></filter></defs>"
+    );
+    let mid = path("marker-mid=\"url(#m)\"");
+    vec![
+        (
+            "n01 duplicate id, marker",
+            format!(
+                "{h}<rect id=\"m\" width=\"1\" height=\"1\"/><defs><marker id=\"m\" overflow=\"visible\">{marker_body}</marker></defs>{mid}</svg>"
+            ),
+        ),
+        (
+            "n02 xml:id marker",
+            format!(
+                "{h}<defs><marker xml:id=\"m\" overflow=\"visible\">{marker_body}</marker></defs>{mid}</svg>"
+            ),
+        ),
+        (
+            "n03 unknown element holds the id first",
+            format!(
+                "{h}<foo id=\"m\"/><defs><marker id=\"m\" overflow=\"visible\">{marker_body}</marker></defs>{mid}</svg>"
+            ),
+        ),
+        (
+            "n04 xlink:id marker",
+            format!(
+                "{h}<defs><marker xlink:id=\"m\" overflow=\"visible\">{marker_body}</marker></defs>{mid}</svg>"
+            ),
+        ),
+        (
+            "n05 xml:id and id",
+            format!(
+                "{h}<defs><marker xml:id=\"m\" id=\"z\" overflow=\"visible\">{marker_body}</marker></defs>{mid}</svg>"
+            ),
+        ),
+        (
+            "n06 duplicate id, marker from a style sheet",
+            format!(
+                "{h}<style>path{{marker:url(#m)}}</style><rect id=\"m\" width=\"1\" height=\"1\"/><defs><marker id=\"m\" overflow=\"visible\">{marker_body}</marker></defs>{}</svg>",
+                path("")
+            ),
+        ),
+        (
+            "n07 duplicate id, pattern",
+            format!(
+                "{h}<rect id=\"p\" width=\"1\" height=\"1\"/><defs><pattern id=\"p\" width=\"1\" height=\"1\">{body}</pattern></defs>{}</svg>",
+                rects("fill=\"url(#p)\"")
+            ),
+        ),
+        (
+            "n10 xml:id group via feImage",
+            format!(
+                "{h}<g xml:id=\"g\">{body}</g><filter id=\"f\"><feImage href=\"#g\"/></filter>{}</svg>",
+                rects("filter=\"url(#f)\"")
+            ),
+        ),
+        (
+            "n18 filter url (#f)",
+            format!("{h}{fe}{}</svg>", rects("filter=\"url (#f)\"")),
+        ),
+        (
+            "n19 filter url<TAB>(#f)",
+            format!("{h}{fe}{}</svg>", rects("filter=\"url&#9;(#f)\"")),
+        ),
+        (
+            "n20 filter url (#f) in a style sheet",
+            format!(
+                "{h}<style>rect{{filter:url (#f)}}</style>{fe}{}</svg>",
+                rects("")
+            ),
+        ),
+        (
+            "n21 feImage s:href",
+            format!(
+                "{h}<defs><g id=\"g\">{body}</g><filter id=\"f\"><feImage s:href=\"#g\"/></filter></defs>{}</svg>",
+                rects("filter=\"url(#f)\"")
+            ),
+        ),
+        (
+            "n22 feImage xml:href",
+            format!(
+                "{h}<defs><g id=\"g\">{body}</g><filter id=\"f\"><feImage xml:href=\"#g\"/></filter></defs>{}</svg>",
+                rects("filter=\"url(#f)\"")
+            ),
+        ),
+        (
+            "n23 pattern s:href",
+            format!(
+                "{h}<defs><pattern id=\"h\" width=\"1\" height=\"1\">{body}</pattern><pattern id=\"p\" s:href=\"#h\"/></defs>{}</svg>",
+                rects("fill=\"url(#p)\"")
+            ),
+        ),
+    ]
+}
+
+/// A pretty-printed group of 300 paths used 600 times: the whitespace between elements
+/// is never copied by usvg, so it must not be charged as text.
+pub fn pretty_group_use() -> String {
+    let paths: String = (0..300)
+        .map(|i| format!("            <path d=\"M{i} 0h1v1z\"/>\n"))
+        .collect();
+    format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1000 1000\">\n<defs>\n<g id=\"g\">\n{paths}</g>\n</defs>\n{}</svg>",
+        "<use href=\"#g\"/>\n".repeat(600)
+    )
+}
