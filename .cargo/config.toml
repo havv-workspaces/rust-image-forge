@@ -1,0 +1,4 @@
+# wasm SIMD (simd128) for the browser build. Every current major browser supports it,
+# so there is no non-SIMD build in v1.
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "target-feature=+simd128"]

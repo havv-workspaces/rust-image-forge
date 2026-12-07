@@ -1,0 +1,258 @@
+//! wasm-bindgen tests for the JS boundary. They only use bytes, so they run under Node
+//! (`wasm-pack test --node crates/wasm`) as well as in a browser.
+#![cfg(target_arch = "wasm32")]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+#[path = "../../core/tests/fixtures.rs"]
+mod fixtures;
+
+use image_forge_wasm::{convert, convert_rgba, formats, prepare, probe};
+use js_sys::{Array, Reflect, Uint8Array};
+use wasm_bindgen::{JsCast, JsError, JsValue};
+use wasm_bindgen_test::{console_log, wasm_bindgen_test};
+
+fn opts(json: &str) -> JsValue {
+    js_sys::JSON::parse(json).unwrap()
+}
+
+/// The thrown value must be a real JS `Error`; returns its `message`.
+fn message(e: JsError) -> String {
+    let v: JsValue = e.into();
+    let err: js_sys::Error = v.dyn_into().expect("a JS Error");
+    String::from(err.message())
+}
+
+fn get(obj: &JsValue, key: &str) -> JsValue {
+    Reflect::get(obj, &JsValue::from_str(key)).unwrap()
+}
+
+fn rgba_of(w: u32, h: u32) -> Uint8Array {
+    Uint8Array::from(fixtures::gradient(w, h).as_raw().as_slice())
+}
+
+#[wasm_bindgen_test]
+fn convert_png_to_jpeg_in_wasm() {
+    let src = fixtures::png(8, 6, [10, 200, 30, 255]);
+    let out = convert(&src, opts(r#"{"target":"jpeg","quality":70}"#)).unwrap();
+    assert_eq!(&out[..3], &[0xFF, 0xD8, 0xFF]);
+}
+
+#[wasm_bindgen_test]
+fn error_message_is_code() {
+    let e = convert(b"hello", opts(r#"{"target":"png"}"#)).unwrap_err();
+    assert_eq!(message(e), "unknown_format");
+    let e = probe(b"hello").unwrap_err();
+    assert_eq!(message(e), "unknown_format");
+    let e = prepare(b"hello", opts(r#"{"target":"png"}"#)).unwrap_err();
+    assert_eq!(message(e), "unknown_format");
+    // Truncated JPEG: corrupt, never a trap.
+    let mut jpeg = fixtures::jpeg(32, 32, 80);
+    jpeg.truncate(jpeg.len() / 2);
+    let e = convert(&jpeg, opts(r#"{"target":"png"}"#)).unwrap_err();
+    assert_eq!(message(e), "corrupt");
+}
+
+#[wasm_bindgen_test]
+fn formats_lists_jpeg_writable() {
+    let list: Array = formats().dyn_into().unwrap();
+    assert_eq!(list.length(), 12);
+    let find = |name: &str| {
+        list.iter()
+            .find(|f| get(f, "name").as_string().as_deref() == Some(name))
+            .unwrap()
+    };
+    let jpeg = find("jpeg");
+    assert_eq!(get(&jpeg, "mime").as_string().unwrap(), "image/jpeg");
+    assert_eq!(get(&jpeg, "extension").as_string().unwrap(), "jpg");
+    assert_eq!(get(&jpeg, "read").as_bool(), Some(true));
+    assert_eq!(get(&jpeg, "write").as_bool(), Some(true));
+    let avif = find("avif");
+    assert_eq!(get(&avif, "read").as_bool(), Some(false));
+    assert_eq!(get(&avif, "write").as_bool(), Some(true));
+    let svg = find("svg");
+    assert_eq!(get(&svg, "read").as_bool(), Some(true));
+    assert_eq!(get(&svg, "write").as_bool(), Some(false));
+    // A plain object, not a Map.
+    assert!(jpeg.is_object() && !jpeg.is_instance_of::<js_sys::Map>());
+}
+
+#[wasm_bindgen_test]
+fn bad_options_message_is_fixed() {
+    let src = fixtures::png(2, 2, [1, 2, 3, 255]);
+    let cases = [
+        r#"{"target":"png","quality":"SECRET_MARKER_123"}"#,
+        r#"{"target":"SECRET_MARKER_123"}"#,
+        r#"{"target":42}"#,
+        r#"{"target":"png","maxWidth":"SECRET_MARKER_123"}"#,
+        r#"{"target":"png","maxWidth":-1}"#,
+        r#"{"target":"png","quality":300}"#,
+        r#"{"target":"png","quality":80.5}"#,
+        r#"{"target":"png","background":[1,2]}"#,
+        r#"{"target":"png","background":"SECRET_MARKER_123"}"#,
+        r#"{"target":"png","svgWidth":{"SECRET_MARKER_123":1}}"#,
+        r#""SECRET_MARKER_123""#,
+        r#"null"#,
+        r#"[1,2,3]"#,
+    ];
+    for case in cases {
+        for e in [
+            convert(&src, opts(case)).expect_err(case),
+            prepare(&src, opts(case)).expect_err(case),
+            convert_rgba(&rgba_of(2, 2), 2, 2, opts(case)).expect_err(case),
+        ] {
+            let m = message(e);
+            assert_eq!(m, "bad_options", "{case}");
+            assert!(!m.contains("SECRET_MARKER_123"));
+        }
+    }
+    let e = convert(&src, JsValue::UNDEFINED).unwrap_err();
+    assert_eq!(message(e), "bad_options");
+}
+
+#[wasm_bindgen_test]
+fn probe_reports_animated_gif() {
+    let p = probe(&fixtures::gif(5, 4, 3)).unwrap();
+    assert_eq!(get(&p, "format").as_string().unwrap(), "gif");
+    assert_eq!(get(&p, "width").as_f64(), Some(5.0));
+    assert_eq!(get(&p, "height").as_f64(), Some(4.0));
+    assert_eq!(get(&p, "animated").as_bool(), Some(true));
+    let p = probe(&fixtures::png(3, 2, [0, 0, 0, 255])).unwrap();
+    assert_eq!(get(&p, "format").as_string().unwrap(), "png");
+    assert_eq!(get(&p, "animated").as_bool(), Some(false));
+}
+
+#[wasm_bindgen_test]
+fn prepare_returns_rgba_of_expected_length() {
+    let src = fixtures::png(7, 5, [9, 8, 7, 255]);
+    let p = prepare(&src, opts(r#"{"target":"webp"}"#)).unwrap();
+    assert_eq!(get(&p, "width").as_f64(), Some(7.0));
+    assert_eq!(get(&p, "height").as_f64(), Some(5.0));
+    let rgba: Uint8Array = get(&p, "rgba").dyn_into().expect("rgba is a Uint8Array");
+    assert_eq!(rgba.length(), 7 * 5 * 4);
+    assert_eq!(rgba.to_vec()[..4], [9, 8, 7, 255]);
+    // The resize box applies.
+    let p = prepare(&src, opts(r#"{"target":"webp","maxWidth":3}"#)).unwrap();
+    let (w, h) = (
+        get(&p, "width").as_f64().unwrap(),
+        get(&p, "height").as_f64().unwrap(),
+    );
+    let rgba: Uint8Array = get(&p, "rgba").dyn_into().unwrap();
+    assert_eq!(w, 3.0);
+    assert_eq!(f64::from(rgba.length()), w * h * 4.0);
+}
+
+#[wasm_bindgen_test]
+fn convert_rgba_rejects_wrong_length() {
+    let o = || opts(r#"{"target":"png"}"#);
+    let short = Uint8Array::new_with_length(4 * 4 * 4 - 1);
+    assert_eq!(
+        message(convert_rgba(&short, 4, 4, o()).unwrap_err()),
+        "corrupt"
+    );
+    let long = Uint8Array::new_with_length(4 * 4 * 4 + 1);
+    assert_eq!(
+        message(convert_rgba(&long, 4, 4, o()).unwrap_err()),
+        "corrupt"
+    );
+    let empty = Uint8Array::new_with_length(0);
+    assert_eq!(
+        message(convert_rgba(&empty, 0, 0, o()).unwrap_err()),
+        "corrupt"
+    );
+    assert_eq!(
+        message(convert_rgba(&empty, 0, 5, o()).unwrap_err()),
+        "corrupt"
+    );
+    // The right length converts.
+    let out = convert_rgba(&rgba_of(4, 4), 4, 4, o()).unwrap();
+    assert_eq!(&out[..8], b"\x89PNG\r\n\x1a\n");
+}
+
+#[wasm_bindgen_test]
+fn convert_rgba_rejects_too_many_pixels() {
+    let o = || opts(r#"{"target":"png"}"#);
+    let tiny = Uint8Array::new_with_length(16);
+    for (w, h) in [
+        (100_000, 100_000),
+        (u32::MAX, u32::MAX),
+        (50_000_001, 1),
+        (u32::MAX, 1),
+    ] {
+        let e = convert_rgba(&tiny, w, h, o()).unwrap_err();
+        assert_eq!(message(e), "too_many_pixels", "{w}x{h}");
+    }
+}
+
+#[wasm_bindgen_test]
+fn avif_encode_runs_in_wasm() {
+    let src = fixtures::png_of(&fixtures::gradient(64, 64));
+    let t0 = js_sys::Date::now();
+    let out = convert(&src, opts(r#"{"target":"avif","quality":60}"#)).unwrap();
+    let ms = js_sys::Date::now() - t0;
+    console_log!("avif 64x64 convert in wasm: {} ms, {} bytes", ms, out.len());
+    assert_eq!(&out[4..12], b"ftypavif");
+    // Pixels the browser decoded go through the same encoder.
+    let out = convert_rgba(&rgba_of(64, 64), 64, 64, opts(r#"{"target":"avif"}"#)).unwrap();
+    assert_eq!(&out[4..12], b"ftypavif");
+}
+
+#[wasm_bindgen_test]
+fn svg_input_converts_in_wasm() {
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 10 10"><rect width="10" height="10" fill="#ff0000"/></svg>"##;
+    let p = probe(svg).unwrap();
+    assert_eq!(get(&p, "format").as_string().unwrap(), "svg");
+    let o = || opts(r#"{"target":"png","svgWidth":32}"#);
+    let prepared = prepare(svg, o()).unwrap();
+    assert_eq!(get(&prepared, "width").as_f64(), Some(32.0));
+    assert_eq!(get(&prepared, "height").as_f64(), Some(32.0));
+    let rgba: Uint8Array = get(&prepared, "rgba").dyn_into().unwrap();
+    assert_eq!(rgba.to_vec()[..4], [255, 0, 0, 255]);
+    let out = convert(svg, o()).unwrap();
+    assert_eq!(&out[..8], b"\x89PNG\r\n\x1a\n");
+}
+
+#[wasm_bindgen_test]
+fn bomb_header_is_refused_in_wasm() {
+    let bomb = fixtures::png_with_header_dims(100_000, 100_000);
+    assert_eq!(message(probe(&bomb).unwrap_err()), "too_many_pixels");
+    let e = convert(&bomb, opts(r#"{"target":"jpeg"}"#)).unwrap_err();
+    assert_eq!(message(e), "too_many_pixels");
+    let e = prepare(&bomb, opts(r#"{"target":"webp"}"#)).unwrap_err();
+    assert_eq!(message(e), "too_many_pixels");
+}
+
+#[wasm_bindgen_test]
+fn iccp_png_converts_in_wasm() {
+    let profile = fixtures::icc_profile(fixtures::P3_D50, 2.2);
+    let src = fixtures::png_with_iccp(2, 2, [200, 100, 50], &profile);
+    let p = prepare(&src, opts(r#"{"target":"png"}"#)).unwrap();
+    let rgba: Uint8Array = get(&p, "rgba").dyn_into().unwrap();
+    let px = rgba.to_vec();
+    assert!(
+        px[0] >= 210 && px[2] <= 40 && px[3] == 255,
+        "{:?}",
+        &px[..4]
+    );
+    let out = convert(&src, opts(r#"{"target":"jpeg"}"#)).unwrap();
+    assert_eq!(&out[..3], &[0xFF, 0xD8, 0xFF]);
+}
+
+#[wasm_bindgen_test]
+fn unsupported_write_target_message() {
+    let src = fixtures::png(2, 2, [1, 2, 3, 255]);
+    let e = convert(&src, opts(r#"{"target":"svg"}"#)).unwrap_err();
+    assert_eq!(message(e), "unsupported");
+    let e = convert_rgba(&rgba_of(2, 2), 2, 2, opts(r#"{"target":"svg"}"#)).unwrap_err();
+    assert_eq!(message(e), "unsupported");
+    // AVIF is not decoded by core: the browser must decode it.
+    let e = convert(&fixtures::avif_with_ispe(4, 4), opts(r#"{"target":"png"}"#)).unwrap_err();
+    assert_eq!(message(e), "unsupported");
+}
+
+#[wasm_bindgen_test]
+fn oversized_input_is_too_large() {
+    let big = vec![0u8; 52_428_801];
+    assert_eq!(message(probe(&big).unwrap_err()), "too_large");
+    let e = convert(&big, opts(r#"{"target":"png"}"#)).unwrap_err();
+    assert_eq!(message(e), "too_large");
+}

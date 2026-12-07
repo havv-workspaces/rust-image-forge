@@ -28,4 +28,24 @@ Công cụ chuyển đổi ảnh miễn phí chạy ngay trong trình duyệt: l
 - Các lần vẽ qua được mọi bước kiểm tra nhưng vẫn quá nặng có thể bị bộ giám sát (watchdog) của ứng dụng ngắt.
 - Trong mọi trường hợp, ứng dụng hiển thị một thông báo lỗi rõ ràng thay vì bị treo.
 
+## API wasm (`image-forge-wasm`)
+
+Build bằng `wasm-pack build crates/wasm --target web --release`; kiểu TypeScript nằm trong `pkg/image_forge_wasm.d.ts`.
+
+- `formats(): FormatInfo[]`: `{ name, mime, extension, read, write }` cho mọi định dạng. AVIF có `read: false`: trình duyệt giải mã AVIF rồi đưa điểm ảnh cho `convertRgba`.
+- `probe(bytes): { format, width, height, animated }`: chỉ đọc phần đầu tệp, không giải mã điểm ảnh.
+- `convert(bytes, options): Uint8Array`
+- `prepare(bytes, options): { width, height, rgba }`: điểm ảnh RGBA8 sRGB, dùng cho bộ mã hoá của trình duyệt (WebP có nén mất dữ liệu qua `OffscreenCanvas`).
+- `convertRgba(rgba, width, height, options): Uint8Array`: `rgba` phải dài đúng `width * height * 4` byte.
+- `options` có dạng `{ target, quality?, maxWidth?, maxHeight?, background?, svgWidth? }`.
+- Khi lỗi, hàm ném ra một `Error` có `message` là một mã cố định: `too_large`, `too_many_pixels`, `unknown_format`, `unsupported`, `corrupt`, `encode_failed`, hoặc `bad_options` (đối tượng options sai cấu trúc hoặc sai kiểu). Thông báo lỗi không bao giờ chứa dữ liệu đầu vào.
+- Giới hạn cố định: 50 MB mỗi tệp, 50 megapixel mỗi ảnh.
+
+## Phát triển
+
+- Test native: `cargo test --workspace`
+- Gói wasm: `wasm-pack build crates/wasm --target web --release` (kết quả ở `crates/wasm/pkg/`). Bản wasm dùng SIMD (`simd128`, đặt trong `.cargo/config.toml`), và wasm-pack chạy `wasm-opt -O3`.
+- Test wasm: `wasm-pack test --node crates/wasm` (thêm `--release` để build tối ưu). Các test chỉ dùng byte nên chạy được bằng Node.
+- Kích thước gói, đo ngày 2026-12-07 (phiên bản 0.1.0, Rust 1.100.1, wasm-bindgen 0.2.130, wasm-opt version 130): `image_forge_wasm_bg.wasm` nặng 3.297.398 byte, còn 1.190.309 byte khi nén gzip (mức mặc định).
+
 English version: [README.md](README.md)

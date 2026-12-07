@@ -28,4 +28,24 @@ Work in progress.
 - Renders that pass every check but are still heavy may be interrupted by the app's watchdog.
 - In every case the app shows a clear error instead of hanging.
 
+## wasm API (`image-forge-wasm`)
+
+Built with `wasm-pack build crates/wasm --target web --release`; TypeScript types are in `pkg/image_forge_wasm.d.ts`.
+
+- `formats(): FormatInfo[]`: `{ name, mime, extension, read, write }` for every format. AVIF is `read: false`: the browser decodes AVIF and passes the pixels to `convertRgba`.
+- `probe(bytes): { format, width, height, animated }`: header only, no pixel decode.
+- `convert(bytes, options): Uint8Array`
+- `prepare(bytes, options): { width, height, rgba }`: RGBA8 sRGB pixels, for encoders the browser provides (lossy WebP through `OffscreenCanvas`).
+- `convertRgba(rgba, width, height, options): Uint8Array`: `rgba` must be exactly `width * height * 4` bytes.
+- `options` is `{ target, quality?, maxWidth?, maxHeight?, background?, svgWidth? }`.
+- Errors throw an `Error` whose `message` is a fixed code: `too_large`, `too_many_pixels`, `unknown_format`, `unsupported`, `corrupt`, `encode_failed`, or `bad_options` (the options object has the wrong shape or types). Messages never contain input data.
+- Limits are fixed: 50 MB per file, 50 megapixels per image.
+
+## Development
+
+- Native tests: `cargo test --workspace`
+- wasm package: `wasm-pack build crates/wasm --target web --release` (output in `crates/wasm/pkg/`). The wasm build uses SIMD (`simd128`, set in `.cargo/config.toml`), and wasm-pack runs `wasm-opt -O3`.
+- wasm tests: `wasm-pack test --node crates/wasm` (add `--release` for an optimised build). The tests only use bytes, so they run under Node.
+- Package size, measured on 2026-12-07 (version 0.1.0, Rust 1.100.1, wasm-bindgen 0.2.130, wasm-opt version 130): `image_forge_wasm_bg.wasm` is 3,297,398 bytes, 1,190,309 bytes with gzip (default level).
+
 Vietnamese version: [README.vi.md](README.vi.md)
