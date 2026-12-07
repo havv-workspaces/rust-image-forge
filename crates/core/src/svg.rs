@@ -41,6 +41,16 @@ pub(crate) const SVG_MAX_CANVAS_PIXELS: u64 = 16_000_000;
 /// SVG source size cap (the general file limit still applies to other formats).
 pub(crate) const SVG_MAX_BYTES: usize = 2 << 20;
 const MAX_STYLE_BYTES: usize = 256 << 10;
+/// Text bytes usvg copies over all element instances (`trim_text` makes an owned String
+/// per text node per instance, `<tref>` one of all text under its target). Text is not
+/// rendered in this build, so the cap only has to allow one copy of a document.
+const MAX_TEXT_BYTES: u64 = SVG_MAX_BYTES as u64;
+/// `<tref>` instances: each one searches the whole document for its target
+/// (usvg text.rs `resolve_tref_text`, about 1.7 ns per node visited).
+const MAX_TREFS: u64 = 1000;
+/// Path vertices (path data bytes / 2) over all element instances: usvg parses and keeps
+/// every `<use>` copy of a path.
+const MAX_VERTICES: u64 = 5_000_000;
 /// tiny-skia evaluates every stop per pixel, and usvg's equal-offset stop clean-up is
 /// quadratic, so stops are capped per gradient and in total before usvg runs.
 const MAX_STOPS_PER_GRADIENT: usize = 256;
@@ -194,18 +204,135 @@ fn check_depth(b: &[u8]) -> Result<(), ForgeError> {
 
 const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
 
-/// `#id` of an href value.
+/// `#id` of an href value, trimmed the lenient way (any Unicode whitespace).
 fn href_id(v: &str) -> Option<&str> {
     v.trim().strip_prefix('#').filter(|s| !s.is_empty())
 }
 
-/// Every `url(#id)` in a value (attribute, style attribute or style sheet).
+/// svgtypes 0.15 `Stream::skip_spaces`.
+fn svg_space(c: u8) -> bool {
+    matches!(c, b' ' | b'\t' | b'\n' | b'\r')
+}
+
+fn skip_svg_spaces(b: &[u8], mut i: usize) -> usize {
+    while b.get(i).copied().is_some_and(svg_space) {
+        i += 1;
+    }
+    i
+}
+
+/// svgtypes 0.15 `IRI::from_str` (funciri.rs `parse_iri`), which usvg uses for every
+/// `href` (svgtree/parse.rs `resolve_href`, text.rs `resolve_tref_text`): spaces, `#`,
+/// the link up to the first `' '` (so a TAB, CR, LF or NBSP stays in the id), then only
+/// spaces.
+fn iri(v: &str) -> Option<&str> {
+    let b = v.as_bytes();
+    let mut i = skip_svg_spaces(b, 0);
+    if b.get(i) != Some(&b'#') {
+        return None;
+    }
+    i += 1;
+    let start = i;
+    while b.get(i).is_some_and(|&c| c != b' ') {
+        i += 1;
+    }
+    let link = v.get(start..i).filter(|l| !l.is_empty())?;
+    (skip_svg_spaces(b, i) == b.len()).then_some(link)
+}
+
+/// svgtypes 0.15 `parse_func_iri` from the `url(` at byte `at`.
+fn func_iri(v: &str, at: usize) -> Option<&str> {
+    let b = v.as_bytes();
+    let mut i = skip_svg_spaces(b, at.saturating_add(4));
+    let quote = match b.get(i) {
+        Some(&q @ (b'\'' | b'"')) => {
+            i = skip_svg_spaces(b, i + 1);
+            Some(q)
+        }
+        _ => None,
+    };
+    if b.get(i) != Some(&b'#') {
+        return None;
+    }
+    i += 1;
+    let start = i;
+    let link = if let Some(q) = quote {
+        while b.get(i).is_some_and(|&c| c != q) {
+            i += 1;
+        }
+        v.get(start..i)?.trim_end()
+    } else {
+        while b.get(i).is_some_and(|&c| c != b' ' && c != b')') {
+            i += 1;
+        }
+        v.get(start..i)?
+    };
+    if link.is_empty() || link.contains(['\'', '"']) {
+        return None;
+    }
+    i = skip_svg_spaces(b, i);
+    if let Some(q) = quote {
+        if b.get(i) != Some(&q) {
+            return None;
+        }
+        i = skip_svg_spaces(b, i + 1);
+    }
+    (b.get(i) == Some(&b')')).then_some(link)
+}
+
+/// Every id an href value may link to: svgtypes' exact reading and the lenient trimmed
+/// one (charging both can only over-count).
+fn href_ids(v: &str) -> impl Iterator<Item = &str> {
+    iri(v).into_iter().chain(href_id(v))
+}
+
+/// Every id a `url(#id)` in a value (attribute, style attribute or style sheet) may link
+/// to: svgtypes' exact `FuncIRI` reading from every `url(` (Paint, FuncIRI and filter
+/// lists all start there) and the lenient reading.
 fn url_ids(v: &str) -> impl Iterator<Item = &str> {
-    v.split("url(").skip(1).filter_map(|rest| {
-        let inner = rest.split(')').next()?;
-        let inner = inner.trim().trim_matches(|c| c == '"' || c == '\'').trim();
-        href_id(inner)
+    v.match_indices("url(").flat_map(move |(at, _)| {
+        let lenient = v
+            .get(at + 4..)
+            .and_then(|rest| rest.split(')').next())
+            .map(|inner| inner.trim().trim_matches(|c| c == '"' || c == '\'').trim())
+            .and_then(href_id);
+        func_iri(v, at).into_iter().chain(lenient)
     })
+}
+
+/// Text bytes of an element's own text children (usvg copies text under `<text>`; text
+/// elsewhere is charged too, except style sheets and scripts, which it never copies).
+fn own_text(n: roxmltree::Node) -> u64 {
+    if matches!(n.tag_name().name(), "style" | "script") {
+        return 0;
+    }
+    n.children()
+        .filter(|c| c.is_text())
+        .filter_map(|c| c.text())
+        .map(|t| t.len() as u64)
+        .fold(0u64, u64::saturating_add)
+}
+
+/// Path data bytes / 2: every vertex needs at least two characters.
+fn path_vertices(n: roxmltree::Node) -> u64 {
+    let len = ["d", "points"]
+        .iter()
+        .filter_map(|a| n.attribute(*a))
+        .map(str::len)
+        .sum::<usize>();
+    (len / 2) as u64
+}
+
+/// Costs of the parse that are not style-sheet costs, over all element instances.
+fn check_parsed(p: &crate::css::Parsed) -> Result<(), ForgeError> {
+    if p.memory() > crate::css::PARSE_MEMORY_BUDGET
+        || p.text > MAX_TEXT_BYTES
+        || p.trefs > MAX_TREFS
+        || p.vertices > MAX_VERTICES
+    {
+        return Err(corrupt("svg too complex"));
+    }
+    Ok(())
 }
 
 /// Rough upper bound on path vertices (for markers): every vertex needs at least two
@@ -258,7 +385,7 @@ fn check_references(doc: &roxmltree::Document) -> Result<(), ForgeError> {
     let mut depth_hist: Vec<u64> = Vec::new();
     // per node, what one parse of the element itself costs (children not included)
     let mut own = vec![crate::css::Parsed::default(); nodes.len()];
-    let mut own_total = crate::css::Parsed::default();
+    let mut trefs: Vec<(usize, &str)> = Vec::new();
     for (i, n) in nodes.iter().enumerate() {
         if let Some(slot) = index.get_mut(n.id().get_usize()) {
             *slot = i;
@@ -285,8 +412,20 @@ fn check_references(doc: &roxmltree::Document) -> Result<(), ForgeError> {
         }
         elements = elements.saturating_add(1);
         vertices = vertices.saturating_add(vertex_bound(*n));
-        let weight = crate::css::Parsed::element(n.attributes().count(), n.attribute("style"));
-        own_total.add(&weight, u64::MAX);
+        let mut weight = crate::css::Parsed::element(n.attributes().count(), n.attribute("style"));
+        let text = own_text(*n);
+        weight.text = text;
+        weight.bytes = weight.bytes.saturating_add(text);
+        weight.vertices = path_vertices(*n);
+        if n.tag_name().name() == "tref" {
+            weight.trefs = 1;
+            if let Some(v) = n
+                .attribute((XLINK_NS, "href"))
+                .or_else(|| n.attribute("href"))
+            {
+                trefs.push((i, v));
+            }
+        }
         if let Some(slot) = own.get_mut(i) {
             *slot = weight;
         }
@@ -336,7 +475,42 @@ fn check_references(doc: &roxmltree::Document) -> Result<(), ForgeError> {
     if stops > MAX_STOPS_TOTAL {
         return Err(corrupt("svg gradient too complex"));
     }
+    // `<tref>` copies all text under its target: text bytes per subtree (children come
+    // after their parent in document order, so a reverse pass sums them).
+    if !trefs.is_empty() {
+        let mut sub_text = vec![0u64; nodes.len()];
+        for (i, n) in nodes.iter().enumerate().rev() {
+            let t = if n.is_text() {
+                n.text().map_or(0, |t| t.len() as u64)
+            } else {
+                sub_text.get(i).copied().unwrap_or(0)
+            };
+            if let Some(slot) = n
+                .parent()
+                .and_then(|p| index.get(p.id().get_usize()))
+                .and_then(|&pi| sub_text.get_mut(pi))
+            {
+                *slot = slot.saturating_add(t);
+            }
+        }
+        for &(i, v) in &trefs {
+            let copied = href_ids(v)
+                .filter_map(|id| ids.get(id))
+                .filter_map(|&t| sub_text.get(t).copied())
+                .max()
+                .unwrap_or(0);
+            if let Some(w) = own.get_mut(i) {
+                w.text = w.text.saturating_add(copied);
+                w.bytes = w.bytes.saturating_add(copied);
+            }
+        }
+    }
+    let mut own_total = crate::css::Parsed::default();
+    for w in &own {
+        own_total.add(w, u64::MAX);
+    }
     // Cheap first pass: every element is parsed at least once.
+    check_parsed(&own_total)?;
     crate::css::check(&css, elements, &own_total, &depth_hist)?;
     let edges_of = |i: usize| -> Vec<(usize, u64, bool)> {
         let Some(n) = nodes.get(i) else {
@@ -358,7 +532,7 @@ fn check_references(doc: &roxmltree::Document) -> Result<(), ForgeError> {
                     "use" | "feImage" | "pattern" | "linearGradient" | "radialGradient"
                 );
             let targets: Vec<&str> = if is_href {
-                href_id(a.value()).into_iter().collect()
+                href_ids(a.value()).collect()
             } else if a.name() == "href" {
                 Vec::new()
             } else {
@@ -448,6 +622,7 @@ fn check_references(doc: &roxmltree::Document) -> Result<(), ForgeError> {
     // Style sheets, `style` attributes and attribute copies apply once per parsed element
     // instance, `<use>` copies included; refused here, before usvg builds anything.
     let all = parsed.get(root).copied().unwrap_or(own_total);
+    check_parsed(&all)?;
     crate::css::check(&css, elements, &all, &depth_hist)?;
     let mut total = size.get(root).copied().unwrap_or(0);
     if !css_targets.is_empty() {

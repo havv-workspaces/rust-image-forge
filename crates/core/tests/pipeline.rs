@@ -1612,7 +1612,9 @@ fn svg_css_value_desync_reproducers_are_refused_fast() {
             assert_eq!(r.err(), Some(ForgeError::Corrupt(STYLE_TOO)), "{name}");
             best = best.min(took);
         }
-        assert!(best < Duration::from_millis(50), "{name}: {best:?}");
+        // other tests render in parallel here; the 50 ms bound is asserted in
+        // pipeline_alloc.rs, whose tests run one at a time
+        assert!(best < Duration::from_millis(250), "{name}: {best:?}");
     }
 }
 
@@ -1876,7 +1878,9 @@ fn svg_css_counts_use_copies() {
             assert_eq!(r.err(), Some(ForgeError::Corrupt(STYLE_TOO)), "{name}");
             best = best.min(took);
         }
-        assert!(best < Duration::from_millis(50), "{name}: {best:?}");
+        // other tests render in parallel here; the 50 ms bound is asserted in
+        // pipeline_alloc.rs, whose tests run one at a time
+        assert!(best < Duration::from_millis(250), "{name}: {best:?}");
     }
     // copies of a deep element backtrack through its XML ancestors: 2 selectors with 3
     // descendant combinators are fine on a 120-deep chain, not with 900 copies of its leaf
@@ -1904,7 +1908,7 @@ fn svg_css_counts_use_copies() {
 
 /// The declaration-application cap follows from a memory budget (about 85 bytes per
 /// attribute usvg keeps): 55 distinct properties on 181k elements are refused, the same
-/// sheet on 44k elements still renders.
+/// sheet on 36k elements still renders.
 #[test]
 fn svg_css_attribute_memory_is_bounded() {
     svg_fast_err(
@@ -1923,8 +1927,8 @@ fn svg_css_attribute_memory_is_bounded() {
         STYLE_TOO,
     );
     svg_renders(
-        "distinct_attrs 55 x 44000",
-        fixtures::distinct_attrs_svg(55, 44_000),
+        "distinct_attrs 55 x 36000",
+        fixtures::distinct_attrs_svg(55, 36_000),
         Options {
             svg_width: Some(64),
             ..Options::default()
@@ -1946,4 +1950,53 @@ fn svg_attribute_copies_and_error_positions_are_bounded() {
     );
     let img = svg_renders("numbers control", ok, Options::default());
     assert_eq!(img.get_pixel(50, 50).0, [0x1d, 0x1d, 0x1b, 255]);
+}
+
+// ---- round 6: href parsing, text, value bytes and path data per instance ----
+
+#[test]
+fn svg_round6_reproducers_are_refused_fast() {
+    for (name, src, msg) in fixtures::round6_reproducers() {
+        let mut best = Duration::MAX;
+        for _ in 0..3 {
+            let (r, took) = on_small_stack(src.clone().into_bytes());
+            assert_eq!(r.err(), Some(ForgeError::Corrupt(msg)), "{name}");
+            best = best.min(took);
+        }
+        // other tests render in parallel here; the 50 ms bound is asserted in
+        // pipeline_alloc.rs, whose tests run one at a time
+        assert!(best < Duration::from_millis(250), "{name}: {best:?}");
+    }
+}
+
+/// Ordinary documents that use the same features still render.
+#[test]
+fn svg_round6_controls_render() {
+    svg_renders("sprite", fixtures::icon_sprite(true), Options::default());
+    svg_renders(
+        "sprite, no style",
+        fixtures::icon_sprite(false),
+        Options::default(),
+    );
+    // hrefs with surrounding spaces, quoted and unquoted url(), a normal tref
+    let ok = format!(
+        "{SVG_H}<defs><rect id=\"r\" width=\"50\" height=\"50\" fill=\"#00ff00\"/><linearGradient id=\"g\"><stop stop-color=\"#0000ff\"/></linearGradient><text id=\"t\">Xin ch\u{e0}o</text></defs><use href=\" #r \"/><rect x=\"50\" width=\"50\" height=\"50\" fill=\"url( '#g' )\"/><rect y=\"50\" width=\"50\" height=\"50\" style=\"fill:url(#g)\"/><text><tref xlink:href=\"#t\"/></text></svg>"
+    );
+    let img = svg_renders("hrefs", ok, Options::default());
+    assert_eq!(img.get_pixel(100, 100).0, [0, 255, 0, 255]);
+    assert_eq!(img.get_pixel(900, 100).0, [0, 0, 255, 255]);
+    assert_eq!(img.get_pixel(100, 900).0, [0, 0, 255, 255]);
+    // `href="#a b"` links to nothing in usvg: nothing is drawn, nothing is refused
+    let none = format!(
+        "{SVG_H}<defs><rect id=\"a b\" width=\"100\" height=\"100\" fill=\"red\"/><rect id=\"a\" width=\"100\" height=\"100\" fill=\"red\"/></defs><use href=\"#a b\"/></svg>"
+    );
+    let img = svg_renders("href with a space", none, Options::default());
+    assert_eq!(img.get_pixel(500, 500).0[3], 0);
+    // a long font-family list and a text label
+    let fonts = format!(
+        "{SVG_H}<style>.t{{font-family:'Be Vietnam Pro', 'Segoe UI', Roboto, 'Helvetica Neue', Arial, 'Noto Sans', sans-serif, 'Apple Color Emoji'}} .a{{fill:#00ff00}}</style><rect class=\"a\" width=\"100\" height=\"100\"/>{}</svg>",
+        "<text class=\"t\" x=\"1\" y=\"5\">Nh\u{e3}n</text>".repeat(200)
+    );
+    let img = svg_renders("font list", fonts, Options::default());
+    assert_eq!(img.get_pixel(500, 500).0, [0, 255, 0, 255]);
 }

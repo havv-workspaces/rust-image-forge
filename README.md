@@ -20,7 +20,11 @@ Work in progress.
 ### SVG limits
 
 - SVG files are limited to 2 MiB.
-- Style sheets use the CSS subset above and stay within fixed caps: at most 4000 declarations and 2000 selectors in total, and declarations x elements (each `<use>` copy counts as more elements; `font` counts 14 declarations, `marker` 3) of about 2.5 million. This keeps the attributes the renderer stores to about 200 MiB. Some large exports are refused because of these caps, for example 1000 classes x 2 declarations on 3000 paths, or a 20,000-element map with 200 classes x 3 declarations.
+- Style sheets use the CSS subset above, with at most 4000 declarations and 2000 selectors.
+- The renderer copies attributes, declaration values and text into every element instance, and every `<use>` copy is one more instance. Memory for this is capped at 200 MiB: about 85 bytes per attribute, plus every declaration value from style sheets and `style` attributes. A `font` shorthand counts as 14 declarations; a `marker` shorthand counts as 3, and its value is copied 3 times. Some large exports are refused because of this cap, for example 1000 classes x 2 declarations on 3000 paths, or a 20,000-element map with 200 classes x 3 declarations.
+- `href` and `url(#...)` references are read exactly as the renderer reads them (an id may end in a tab or a non-breaking space), and every copy they create is counted.
+- Text is not rendered. A document is refused when its text, counting `<use>` and `<tref>` copies, exceeds 2 MiB, or when it has more than 1000 `<tref>` copies.
+- Path data is limited to about 5 million vertices, counting `<use>` copies.
 - Renders that pass every check but are still heavy may be interrupted by the app's watchdog.
 - In every case the app shows a clear error instead of hanging.
 

@@ -72,17 +72,15 @@ const MAX_SELECTOR_BOUND: u64 = 2000;
 /// simplecss clones a rule's declaration list for every selector of its list; selector
 /// bound x declaration bound caps the cloned declarations (about 40 bytes each).
 const MAX_CLONED_DECLARATIONS: u64 = 1_000_000;
-/// Memory usvg keeps per declaration it writes into an element instance: one owned
-/// attribute per distinct presentation property (measured about 81-85 bytes per write
-/// when every write is a distinct property).
-const BYTES_PER_APPLICATION: u64 = 85;
-/// Memory budget for attributes written from style sheets (wasm32 has about 4 GiB
-/// shared by all workers).
-const CSS_ATTRIBUTE_BUDGET: u64 = 200 << 20;
-/// usvg writes every declaration of every matching rule into every parsed element
-/// instance, expanding shorthands: weighted declarations x instances (about 2.47e6, also
-/// well under a second of writes at about 63 ns each).
-const MAX_DECLARATION_APPLICATIONS: u64 = CSS_ATTRIBUTE_BUDGET / BYTES_PER_APPLICATION;
+/// Memory usvg keeps per attribute of an element instance, not counting an owned value:
+/// measured about 81-85 bytes per declaration write when every write is a distinct
+/// property with a one-byte value.
+pub(crate) const BYTES_PER_ATTRIBUTE: u64 = 85;
+/// Memory budget for what usvg's svgtree parse keeps per element instance: attributes,
+/// owned declaration values (style sheets and `style` attributes are copied with
+/// `StringStorage::new_owned` for every instance, parse.rs `insert_attribute`) and text
+/// (wasm32 has about 4 GiB shared by all workers).
+pub(crate) const PARSE_MEMORY_BUDGET: u64 = 200 << 20;
 /// Extra weight of a `font` shorthand (usvg writes 14 attributes for it).
 const FONT_EXTRA: u64 = 13;
 /// Extra weight of a `marker` shorthand (usvg writes 3 attributes for it).
@@ -112,6 +110,10 @@ pub(crate) struct CssStats {
     pub(crate) shorthand_extra: u64,
     /// Per rule: selectors x (`:` bytes + shorthand extra) of its declaration block.
     pub(crate) applied: u64,
+    /// Per rule: selectors x (85 x (`:` bytes + shorthand extra) + value bytes), where
+    /// the value bytes are the block's bytes (three times with a `marker` shorthand,
+    /// which usvg writes into three attributes): memory per element instance.
+    applied_bytes: u64,
     /// Error sites x text length, summed over sheets (see `MAX_POSITION_WORK`).
     position_work: u64,
     /// Selectors the strict parser found.
@@ -175,6 +177,19 @@ fn error_sites(b: &[u8]) -> u64 {
     sites
 }
 
+/// Owned value bytes usvg may copy for a declaration block or `style` value: its length,
+/// three times when it may hold a `marker` shorthand (written to three attributes).
+fn value_bytes(b: &[u8]) -> u64 {
+    let len = b.len() as u64;
+    // a `marker` name, matched as in `shorthand_extra`
+    let marker = (0..b.len()).any(|i| {
+        b.get(i..i + 6)
+            .is_some_and(|w| w.eq_ignore_ascii_case(b"marker"))
+            && !b.get(i + 6).is_some_and(|&c| name_byte(c))
+    });
+    if marker { len.saturating_mul(3) } else { len }
+}
+
 /// simplecss's error-position work for a `style` attribute value.
 fn position_work(b: &[u8]) -> u64 {
     error_sites(b)
@@ -184,35 +199,55 @@ fn position_work(b: &[u8]) -> u64 {
 
 /// What usvg parses per element instance (a `<use>` copy is parsed again): the element,
 /// the attributes it keeps (XML attributes and inline `style` declarations, `font` and
-/// `marker` weighted), and simplecss's position work for its `style` attribute.
+/// `marker` weighted), the bytes it owns (inline `style` values and text), simplecss's
+/// position work for its `style` attribute, its text bytes, its path vertices and its
+/// `<tref>` elements.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Parsed {
     pub(crate) elements: u64,
     pub(crate) attributes: u64,
+    pub(crate) bytes: u64,
     pub(crate) inline_work: u64,
+    pub(crate) text: u64,
+    pub(crate) vertices: u64,
+    pub(crate) trefs: u64,
 }
 
 impl Parsed {
     /// One element with `attributes` XML attributes and an optional `style` attribute.
     pub(crate) fn element(attributes: usize, style: Option<&str>) -> Self {
-        let (decls, work) = style.map_or((0, 0), |v| {
+        let (decls, bytes, work) = style.map_or((0, 0, 0), |v| {
             let b = v.as_bytes();
             (
                 count(b, b':').saturating_add(shorthand_extra(b)),
+                value_bytes(b),
                 position_work(b),
             )
         });
         Parsed {
             elements: 1,
             attributes: (attributes as u64).saturating_add(decls),
+            bytes,
             inline_work: work,
+            ..Parsed::default()
         }
     }
 
     pub(crate) fn add(&mut self, o: &Parsed, elements_cap: u64) {
         self.elements = self.elements.saturating_add(o.elements).min(elements_cap);
         self.attributes = self.attributes.saturating_add(o.attributes);
+        self.bytes = self.bytes.saturating_add(o.bytes);
         self.inline_work = self.inline_work.saturating_add(o.inline_work);
+        self.text = self.text.saturating_add(o.text);
+        self.vertices = self.vertices.saturating_add(o.vertices);
+        self.trefs = self.trefs.saturating_add(o.trefs);
+    }
+
+    /// Memory of the attributes and owned bytes alone.
+    pub(crate) fn memory(&self) -> u64 {
+        BYTES_PER_ATTRIBUTE
+            .saturating_mul(self.attributes)
+            .saturating_add(self.bytes)
     }
 }
 
@@ -675,10 +710,14 @@ pub(crate) fn scan(text: &str, st: &mut CssStats) -> Result<(), ForgeError> {
         p.declarations()?;
         let block = b.get(start..p.i).unwrap_or_default();
         let weight = count(block, b':').saturating_add(shorthand_extra(block));
+        let bytes = BYTES_PER_ATTRIBUTE
+            .saturating_mul(weight)
+            .saturating_add(value_bytes(block));
         sites = sites.saturating_add(error_sites(b.get(rule_start..p.i).unwrap_or_default()));
         let n = sels.len() as u64;
         st.selectors = st.selectors.saturating_add(n);
         st.applied = st.applied.saturating_add(n.saturating_mul(weight));
+        st.applied_bytes = st.applied_bytes.saturating_add(n.saturating_mul(bytes));
         if st.selectors > MAX_SELECTORS {
             return Err(too());
         }
@@ -711,18 +750,15 @@ pub(crate) fn check(
 ) -> Result<(), ForgeError> {
     let instances = parsed.elements.max(elements);
     let bytes_weighted = st.colons.saturating_add(st.shorthand_extra);
+    // memory per instance from the sheets, times instances, plus what the document keeps
     let kept = |per_instance: u64| {
         per_instance
             .saturating_mul(instances)
-            .saturating_add(parsed.attributes)
+            .saturating_add(parsed.memory())
     };
-    // attribute copies alone (no style sheet involved)
-    if parsed.attributes > MAX_DECLARATION_APPLICATIONS {
-        return Err(corrupt("svg too complex"));
-    }
     if st.selectors.saturating_mul(instances) > MAX_SELECTOR_MATCHES
-        || kept(bytes_weighted) > MAX_DECLARATION_APPLICATIONS
-        || kept(st.applied) > MAX_DECLARATION_APPLICATIONS
+        || kept(BYTES_PER_ATTRIBUTE.saturating_mul(bytes_weighted)) > PARSE_MEMORY_BUDGET
+        || kept(st.applied_bytes) > PARSE_MEMORY_BUDGET
         || st.position_work.saturating_add(parsed.inline_work) > MAX_POSITION_WORK
     {
         return Err(too());

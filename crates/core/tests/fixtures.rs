@@ -763,3 +763,187 @@ pub fn attribute_and_position_reproducers() -> Vec<(&'static str, String, &'stat
         ),
     ]
 }
+
+/// The round-5 re-review reproducers (scaled where the original file was large): href
+/// ids that only svgtypes reads (TAB, CR, LF, NBSP), text copied per `<use>` and per
+/// `<tref>`, long declaration values copied per element instance, and path data copied
+/// per `<use>`. Each entry: name, document, expected fixed message.
+pub fn round6_reproducers() -> Vec<(&'static str, String, &'static str)> {
+    let h = "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" viewBox=\"0 0 100 100\">";
+    let a = |n: usize| "a".repeat(n);
+    let uses = |id: &str, n: usize| format!("<use href=\"#{id}\"/>").repeat(n);
+    let rects = |n: usize| "<rect width='1' height='1'/>".repeat(n);
+    let chain = |n: usize| "<g>".repeat(n);
+    let unchain = |n: usize| "</g>".repeat(n);
+    vec![
+        // N1: `href="#a&#9;"` links to `id="a&#9;"` in usvg, not to `id="a"`
+        (
+            "v34 tab href, descendant selectors on deep copies",
+            format!(
+                "{h}<style>nope * * *{{fill:red}}</style><g id='a'/><defs>{}<g id='a&#9;'>{}</g>{}</defs>{}</svg>",
+                chain(118),
+                rects(100),
+                unchain(118),
+                "<use href='#a&#9;'/>".repeat(200)
+            ),
+            "svg stylesheet too complex",
+        ),
+        (
+            "v31 tab href, nested copies",
+            format!(
+                "{h}<style>*{{fill:red;stroke:blue;stroke-width:2;opacity:.5;font:1px a}}</style><defs><g id='a'/><g id='a&#9;'>{}</g><g id='b'/><g id='b&#9;'>{}</g></defs>{}</svg>",
+                rects(500),
+                "<use href='#a&#9;'/>".repeat(30),
+                "<use href='#b&#9;'/>".repeat(30)
+            ),
+            "svg stylesheet too complex",
+        ),
+        (
+            "v29 tab href, plain",
+            format!(
+                "{h}<defs><g id='a'/><g id='a&#9;'>{}</g></defs>{}</svg>",
+                rects(2000),
+                "<use href='#a&#9;'/>".repeat(999)
+            ),
+            "svg too complex",
+        ),
+        (
+            "LF, CR and NBSP in ids",
+            format!(
+                "{h}<defs><g id='a'/><g id='a&#10;'>{r}</g><g id='a&#13;'>{r}</g><g id='a\u{a0}'>{r}</g></defs>{}{}{}</svg>",
+                "<use href='#a&#10;'/>".repeat(300),
+                "<use href='#a&#13;'/>".repeat(300),
+                "<use href='#a\u{a0}'/>".repeat(300),
+                r = rects(1000)
+            ),
+            "svg too complex",
+        ),
+        // N3: text copied per `<use>` / `<tref>`
+        (
+            "v20 use of a text with 50 tref",
+            format!(
+                "{h}<defs><text id=\"t\">{}</text><text id=\"u\">{}</text></defs>{}</svg>",
+                a(100_000),
+                "<tref xlink:href=\"#t\"/>".repeat(50),
+                uses("u", 999)
+            ),
+            "svg too complex",
+        ),
+        (
+            "v25 use of a text with 50 tref of 20 KB",
+            format!(
+                "{h}<defs><text id=\"t\">{}</text><text id=\"u\">{}</text></defs>{}</svg>",
+                a(20_000),
+                "<tref xlink:href=\"#t\"/>".repeat(50),
+                uses("u", 999)
+            ),
+            "svg too complex",
+        ),
+        (
+            "v06 text x 999 use (scaled to 100 KB)",
+            format!(
+                "{h}<defs><text id=\"t\">{}</text></defs>{}</svg>",
+                a(100_000),
+                uses("t", 999)
+            ),
+            "svg too complex",
+        ),
+        (
+            "v24 tref x 400 (scaled to 100 KB)",
+            format!(
+                "{h}<defs><text id=\"t\">{}</text></defs><text>{}</text></svg>",
+                a(100_000),
+                "<tref xlink:href=\"#t\"/>".repeat(400)
+            ),
+            "svg too complex",
+        ),
+        (
+            "v23 tref scans (scaled to 2000 tref)",
+            format!(
+                "{h}<text>{}</text><text id='t'>a</text></svg>",
+                "<tref xlink:href='#t'/>".repeat(2000)
+            ),
+            "svg too complex",
+        ),
+        // N2: declaration values copied per element instance
+        (
+            "v01 sheet value of 250 KB on 4000 g",
+            format!(
+                "{h}<style>*{{fill:{}}}</style>{}</svg>",
+                a(250_000),
+                "<g/>".repeat(4000)
+            ),
+            "svg stylesheet too complex",
+        ),
+        (
+            "v03 font-family of 250 KB on 2000 g",
+            format!(
+                "{h}<style>*{{font-family:{}}}</style>{}</svg>",
+                a(250_000),
+                "<g/>".repeat(2000)
+            ),
+            "svg stylesheet too complex",
+        ),
+        (
+            "v27 sheet value of 250 KB on 8000 g",
+            format!(
+                "{h}<style>*{{fill:{}}}</style>{}</svg>",
+                a(250_000),
+                "<g/>".repeat(8000)
+            ),
+            "svg stylesheet too complex",
+        ),
+        (
+            "v26 inline style value x 600 use (scaled to 400 KB)",
+            format!(
+                "{h}<defs><g id=\"a\" style=\"fill:{}\"/></defs>{}</svg>",
+                a(400_000),
+                uses("a", 600)
+            ),
+            "svg too complex",
+        ),
+        // N4: path data copied per `<use>`
+        (
+            "v28 path x 300 use (scaled to 200 KB)",
+            format!(
+                "{h}<defs><path id=\"p\" d=\"M0 0{}\"/></defs>{}</svg>",
+                " 1 1".repeat(50_000),
+                uses("p", 300)
+            ),
+            "svg too complex",
+        ),
+        (
+            "v10 path x 999 use (scaled to 100 KB)",
+            format!(
+                "{h}<defs><path id=\"p\" d=\"M0 0{}\"/></defs>{}</svg>",
+                " 1 1".repeat(25_000),
+                uses("p", 999)
+            ),
+            "svg too complex",
+        ),
+    ]
+}
+
+/// The reviewer's svgo-style icon sprite: 500 symbols of 3 shapes, 500 `<use>`.
+pub fn icon_sprite(with_style: bool) -> String {
+    let sym: String = (0..500)
+        .map(|i| format!("<symbol id=\"i{i}\" viewBox=\"0 0 24 24\"><path d=\"M{} 2l10 10-10 10z\"/><path d=\"M2 2h20v2H2z\" class=\"a\"/><circle cx=\"12\" cy=\"12\" r=\"3\" class=\"b\"/></symbol>", i % 20))
+        .collect();
+    let uses: String = (0..500)
+        .map(|i| {
+            format!(
+                "<use href=\"#i{i}\" x=\"{}\" y=\"{}\" width=\"24\" height=\"24\"/>",
+                (i % 40) * 25,
+                (i / 40) * 25
+            )
+        })
+        .collect();
+    let style = if with_style {
+        "<style>.a{fill:#333}.b{fill:#e44;stroke:#fff;stroke-width:1}</style>"
+    } else {
+        ""
+    };
+    format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1000 1000\">{style}<defs>{sym}</defs>{uses}</svg>"
+    )
+}

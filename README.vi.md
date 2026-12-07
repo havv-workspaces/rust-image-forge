@@ -20,7 +20,11 @@ Công cụ chuyển đổi ảnh miễn phí chạy ngay trong trình duyệt: l
 ### Giới hạn với SVG
 
 - Tệp SVG tối đa 2 MiB.
-- Bảng CSS phải dùng tập con ở trên và nằm trong các giới hạn cố định: tổng cộng tối đa 4000 khai báo và 2000 bộ chọn, và số khai báo x số phần tử khoảng 2,5 triệu. Mỗi bản sao `<use>` được tính thêm phần tử; `font` tính như 14 khai báo, `marker` như 3. Nhờ vậy bộ nhớ thuộc tính mà trình vẽ lưu giữ ở mức khoảng 200 MiB. Một số tệp xuất lớn bị từ chối vì các giới hạn này, ví dụ 1000 class x 2 khai báo trên 3000 path, hoặc một bản đồ 20.000 phần tử với 200 class x 3 khai báo.
+- Bảng CSS phải dùng tập con ở trên, tối đa 4000 khai báo và 2000 bộ chọn.
+- Trình vẽ sao chép thuộc tính, giá trị khai báo và văn bản vào từng thể hiện phần tử, và mỗi bản sao `<use>` là thêm một thể hiện. Bộ nhớ cho phần này bị giới hạn ở 200 MiB: khoảng 85 byte mỗi thuộc tính, cộng với mọi giá trị khai báo từ bảng CSS và thuộc tính `style`. `font` tính như 14 khai báo; `marker` tính như 3, và giá trị của nó bị chép 3 lần. Một số tệp xuất lớn bị từ chối vì giới hạn này, ví dụ 1000 class x 2 khai báo trên 3000 path, hoặc một bản đồ 20.000 phần tử với 200 class x 3 khai báo.
+- Tham chiếu `href` và `url(#...)` được đọc đúng như trình vẽ đọc (id có thể kết thúc bằng tab hoặc dấu cách không ngắt), và mọi bản sao chúng tạo ra đều được tính.
+- Văn bản không được vẽ. Tài liệu bị từ chối khi văn bản, tính cả các bản sao `<use>` và `<tref>`, vượt quá 2 MiB, hoặc khi có hơn 1000 bản sao `<tref>`.
+- Dữ liệu path tối đa khoảng 5 triệu đỉnh, tính cả các bản sao `<use>`.
 - Các lần vẽ qua được mọi bước kiểm tra nhưng vẫn quá nặng có thể bị bộ giám sát (watchdog) của ứng dụng ngắt.
 - Trong mọi trường hợp, ứng dụng hiển thị một thông báo lỗi rõ ràng thay vì bị treo.
 
