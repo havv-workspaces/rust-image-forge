@@ -27,7 +27,7 @@ usvg = { version = "=0.45.1", default-features = false }
 # version usvg 0.45.1 uses.
 simplecss = "=0.2.2"
 # Benchmarks only (`cargo bench -p image-forge-core`): no plots, no rayon, no HTML reports.
-criterion = { version = "0.7", default-features = false, features = ["cargo_bench_support"] }
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 
 [[bench]]
 name = "convert"
