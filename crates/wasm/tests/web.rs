@@ -256,3 +256,33 @@ fn oversized_input_is_too_large() {
     let e = convert(&big, opts(r#"{"target":"png"}"#)).unwrap_err();
     assert_eq!(message(e), "too_large");
 }
+
+/// The module's linear memory has a hard maximum of 1 GiB (16384 pages), set at link time
+/// in `.cargo/config.toml`. Neither check below commits any memory: both requests are
+/// refused up front because they exceed the maximum.
+#[wasm_bindgen_test]
+fn memory_maximum_is_1_gib() {
+    const PAGE: f64 = 65_536.0;
+    const MAX_PAGES: f64 = 16_384.0;
+    let memory = wasm_bindgen::memory();
+    let buffer = get(&memory, "buffer");
+    let pages = get(&buffer, "byteLength").as_f64().unwrap() / PAGE;
+    assert!(pages < MAX_PAGES, "{pages} pages already");
+    // JS side: growing one page past the maximum throws a RangeError.
+    let grow: js_sys::Function = get(&memory, "grow").dyn_into().unwrap();
+    let past = Array::of1(&JsValue::from_f64(MAX_PAGES - pages + 1.0));
+    let err = Reflect::apply(&grow, &memory, &past).expect_err("grow past 1 GiB must throw");
+    assert!(err.is_instance_of::<js_sys::RangeError>(), "{err:?}");
+    // Rust side: the allocator's memory.grow returns -1, so a fallible reservation over
+    // 1 GiB fails (an infallible one would abort: RuntimeError "unreachable").
+    // `black_box` keeps LLVM from eliding the allocation (and assuming it succeeded).
+    use std::hint::black_box;
+    let mut v: Vec<u8> = Vec::new();
+    let over = v.try_reserve_exact(black_box((1 << 30) + 1));
+    black_box(&v);
+    assert!(over.is_err());
+    // Ordinary allocations still work.
+    let ok = v.try_reserve_exact(black_box(16 << 20));
+    black_box(&v);
+    assert!(ok.is_ok());
+}

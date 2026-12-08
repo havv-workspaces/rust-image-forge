@@ -1,4 +1,10 @@
-# wasm SIMD (simd128) for the browser build. Every current major browser supports it,
-# so there is no non-SIMD build in v1.
+# wasm32 build settings (wasm package; the worker crate shares the target).
+# - simd128: every current major browser supports wasm SIMD, so there is no non-SIMD
+#   build in v1.
+# - --max-memory: hard 1 GiB (16384 pages) linear-memory maximum, so a memory bomb fails
+#   inside the worker instead of exhausting the tab. The initial memory stays the default.
 [target.wasm32-unknown-unknown]
-rustflags = ["-C", "target-feature=+simd128"]
+rustflags = [
+    "-C", "target-feature=+simd128",
+    "-C", "link-arg=--max-memory=1073741824",
+]

@@ -39,13 +39,13 @@ Built with `wasm-pack build crates/wasm --target web --release`; TypeScript type
 - `convertRgba(rgba, width, height, options): Uint8Array`: `rgba` must be exactly `width * height * 4` bytes.
 - `options` is `{ target, quality?, maxWidth?, maxHeight?, background?, svgWidth? }`.
 - Errors throw an `Error` whose `message` is a fixed code: `too_large`, `too_many_pixels`, `unknown_format`, `unsupported`, `corrupt`, `encode_failed`, or `bad_options` (the options object has the wrong shape or types). Messages never contain input data.
-- Limits are fixed: 50 MB per file, 50 megapixels per image.
+- Limits are fixed: 50 MB per file, 50 megapixels per image. The module's memory is capped at 1 GiB: if a conversion still runs out of memory, the call throws a `WebAssembly.RuntimeError` (a trap) and that module instance should be discarded.
 
 ## Development
 
 - Native tests: `cargo test --workspace`
-- wasm package: `wasm-pack build crates/wasm --target web --release` (output in `crates/wasm/pkg/`). The wasm build uses SIMD (`simd128`, set in `.cargo/config.toml`), and wasm-pack runs `wasm-opt -O3`.
+- wasm package: `wasm-pack build crates/wasm --target web --release` (output in `crates/wasm/pkg/`). The wasm build uses SIMD (`simd128`, set in `.cargo/config.toml`), caps linear memory at 1 GiB (`--max-memory`, same file), and wasm-pack runs `wasm-opt -O3`.
 - wasm tests: `wasm-pack test --node crates/wasm` (add `--release` for an optimised build). The tests only use bytes, so they run under Node.
-- Package size, measured on 2026-12-07 (version 0.1.0, Rust 1.100.1, wasm-bindgen 0.2.130, wasm-opt version 130): `image_forge_wasm_bg.wasm` is 3,297,398 bytes, 1,190,309 bytes with gzip (default level).
+- Package size, measured on 2026-12-08 (version 0.1.0, Rust 1.100.1, wasm-bindgen 0.2.130, wasm-opt version 130): `image_forge_wasm_bg.wasm` is 3,297,401 bytes, 1,190,258 bytes with gzip (default level).
 
 Vietnamese version: [README.vi.md](README.vi.md)
