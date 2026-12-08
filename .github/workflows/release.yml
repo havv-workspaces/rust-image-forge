@@ -4,8 +4,9 @@ name: release
 # run the same checks as ci.yml, build the two release assets and publish a GitHub Release
 # (which also creates the tag). Does nothing when the version is already released.
 #
-# Releases come from the default branch (main) only: scheduled workflows run there, and the
-# `decide` job refuses any other ref (also for workflow_dispatch on another branch). There is
+# Releases come from `main` only. It must be the repository's default branch, because scheduled
+# workflows only run there; the `decide` job refuses any other ref (also for workflow_dispatch
+# on another branch). There is
 # no version-bump workflow and no bot commit: the owner bumps the version on dev and promotes
 # dev to main. Only the `publish` job has a write token; it runs no repository code, it only
 # attaches the artifacts that the checked jobs built.
@@ -23,8 +24,11 @@ concurrency:
 
 jobs:
   decide:
-    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    # The `schedule` payload has no `repository` object, so the default branch cannot be read
+    # from the event: the branch is fixed here. The repository's default branch must be `main`.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
     outputs:
@@ -62,6 +66,7 @@ jobs:
     needs: [decide, checks]
     if: needs.decide.outputs.go == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
@@ -70,16 +75,17 @@ jobs:
           pattern: release-*
           merge-multiple: true
           path: dist
-      - name: Checksums
+      - name: Verify and write checksums
         working-directory: dist
         env:
           VERSION: ${{ needs.decide.outputs.version }}
         run: |
           set -euo pipefail
           ls -l
-          test -f "image-forge-wasm-v${VERSION}.tgz"
-          test -f "image-forge-worker-v${VERSION}.tgz"
-          test "$(ls | wc -l)" -eq 2
+          test "$(ls | wc -l)" -eq 4
+          # Integrity across the job boundary: hashes computed right after packing.
+          sha256sum --check "image-forge-wasm-v${VERSION}.tgz.sha256"
+          sha256sum --check "image-forge-worker-v${VERSION}.tgz.sha256"
           sha256sum "image-forge-wasm-v${VERSION}.tgz" "image-forge-worker-v${VERSION}.tgz" > SHA256SUMS
           cat SHA256SUMS
           sha256sum --check SHA256SUMS
@@ -91,6 +97,15 @@ jobs:
         working-directory: dist
         run: |
           set -euo pipefail
+          # `gh release create` attaches to an existing tag silently: the tag must still be absent.
+          if out="$(gh api "repos/${GH_REPO}/git/ref/tags/v${VERSION}" 2>&1)"; then
+            echo "tag v${VERSION} appeared since the decision; refusing to publish"
+            exit 1
+          fi
+          case "$out" in
+            *"HTTP 404"*|*"Not Found"*) ;;
+            *) echo "unexpected answer while checking the tag: $out"; exit 1 ;;
+          esac
           gh release create "v${VERSION}" \
             "image-forge-wasm-v${VERSION}.tgz" \
             "image-forge-worker-v${VERSION}.tgz" \

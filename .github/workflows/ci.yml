@@ -15,11 +15,16 @@ on:
 permissions:
   contents: read
 
+# Inside a called workflow `github.event_name` is the caller's event (schedule or
+# workflow_dispatch for a release), so a release run is never cancelled; only newer
+# pushes and pull request updates cancel older runs of the same ref.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'workflow_call' }}
+  cancel-in-progress: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
 
 env:
+  # Exact stable toolchain, identical to rust-toolchain.toml. Bumping it is a manual change (both files).
+  RUST_TOOLCHAIN: "1.100.1"
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   # Every `cargo install` below uses --locked with an exact version.
@@ -41,9 +46,12 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (no version tags; toolchain is set by input)
         with:
-          toolchain: stable
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
+          save-if: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
@@ -67,9 +75,12 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (no version tags; toolchain is set by input)
         with:
-          toolchain: stable
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
+          save-if: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
@@ -79,12 +90,13 @@ jobs:
       - name: Build the browser package
         run: wasm-pack build crates/wasm --target web --release
       - name: wasm-pack tests (Node)
-        run: wasm-pack test --node crates/wasm --release
+        run: wasm-pack test --node --release crates/wasm
       # Also asserts the module's memory maximum is 32768 pages (2 GiB) and that it uses SIMD.
       - name: JS package tests
         run: node --test crates/wasm/tests/glue.test.mjs
       - name: Package version matches the workspace version
         run: node .github/scripts/version.mjs --check --pkg
+      # No third-party JavaScript has run in this job, so the package is final here.
       - name: Pack the release asset
         run: |
           set -euo pipefail
@@ -95,11 +107,14 @@ jobs:
           # shellcheck disable=SC2086
           tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
             -C crates/wasm/pkg -cf - $files | gzip -n -9 > "dist/image-forge-wasm-v${version}.tgz"
+          (cd dist && sha256sum "image-forge-wasm-v${version}.tgz" > "image-forge-wasm-v${version}.tgz.sha256" && cat ./*.sha256)
           ls -l dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-wasm
-          path: dist/image-forge-wasm-v*.tgz
+          path: |
+            dist/image-forge-wasm-v*.tgz
+            dist/image-forge-wasm-v*.tgz.sha256
           if-no-files-found: error
           retention-days: 3
 
@@ -112,10 +127,13 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (no version tags; toolchain is set by input)
         with:
-          toolchain: stable
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: clippy
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
+          save-if: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
@@ -130,8 +148,31 @@ jobs:
           size="$(find crates/worker/build -type f -print0 | sort -z | xargs -0 cat | gzip -9 | wc -c)"
           echo "worker bundle: ${size} bytes gzip (limit ${WORKER_MAX_GZIP_BYTES})"
           test "$size" -le "$WORKER_MAX_GZIP_BYTES"
+      # The release asset is packed and uploaded HERE, before any third-party npm code is
+      # installed or run (the smoke test below installs wrangler and re-runs the build
+      # command, which rewrites crates/worker/build/). Nothing after this step can change it.
+      - name: Pack the release asset
+        run: |
+          set -euo pipefail
+          version="$(node .github/scripts/version.mjs)"
+          mkdir -p dist "$RUNNER_TEMP/stage"
+          cp -r crates/worker/build "$RUNNER_TEMP/stage/build"
+          cp -r migrations "$RUNNER_TEMP/stage/migrations"
+          tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
+            -C "$RUNNER_TEMP/stage" -cf - build migrations | gzip -n -9 > "dist/image-forge-worker-v${version}.tgz"
+          (cd dist && sha256sum "image-forge-worker-v${version}.tgz" > "image-forge-worker-v${version}.tgz.sha256" && cat ./*.sha256)
+          ls -l dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-worker
+          path: |
+            dist/image-forge-worker-v*.tgz
+            dist/image-forge-worker-v*.tgz.sha256
+          if-no-files-found: error
+          retention-days: 3
       # Local smoke test only: wrangler runs with --local (workerd + a local D1 file), with no
-      # Cloudflare login, token or account. Pinned wrangler is installed outside the repo.
+      # Cloudflare login, token or account. Pinned wrangler is installed outside the repo. Its
+      # transitive npm dependencies are not locked, which is why this runs after the upload.
       - name: Install wrangler (pinned, local use only)
         run: |
           set -euo pipefail
@@ -156,22 +197,6 @@ jobs:
           done
           node scripts/smoke-worker.mjs http://127.0.0.1:8787 --persist-to "$state" \
             || { cat "$RUNNER_TEMP/wrangler-dev.log"; exit 1; }
-      - name: Pack the release asset
-        run: |
-          set -euo pipefail
-          version="$(node .github/scripts/version.mjs)"
-          mkdir -p dist stage
-          cp -r crates/worker/build stage/build
-          cp -r migrations stage/migrations
-          tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
-            -C stage -cf - build migrations | gzip -n -9 > "dist/image-forge-worker-v${version}.tgz"
-          ls -l dist
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release-worker
-          path: dist/image-forge-worker-v*.tgz
-          if-no-files-found: error
-          retention-days: 3
 
   # Coverage-guided fuzzing, 60 s per target. Runs on every push to dev and on PRs, never as
   # part of a release (the release gate is check + wasm + worker). A failure keeps the crash
@@ -186,24 +211,24 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (no version tags; toolchain is set by input)
         with:
+          # Floating nightly on purpose (libFuzzer needs it); the fuzz job is not a release gate.
           toolchain: nightly
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: fuzz
+          cache-bin: true
+          save-if: true
       - name: Install cargo-fuzz
         run: cargo install --locked cargo-fuzz --version "$CARGO_FUZZ_VERSION"
       - name: Generate seed corpora
         run: cargo +nightly run --manifest-path fuzz/Cargo.toml --bin seed
       - name: Fuzz probe
-        continue-on-error: false
         run: cargo +nightly fuzz run probe -- -max_total_time=60
       - name: Fuzz convert
         if: ${{ !cancelled() }}
-        continue-on-error: false
         run: cargo +nightly fuzz run convert -- -max_total_time=60
       - name: Fuzz stats_parse_events
         if: ${{ !cancelled() }}
-        continue-on-error: false
         run: cargo +nightly fuzz run stats_parse_events -- -max_total_time=60
       - name: Upload crash inputs
         if: failure()

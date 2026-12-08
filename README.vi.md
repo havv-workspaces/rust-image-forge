@@ -145,7 +145,7 @@ Worker không phục vụ file tĩnh. Nền tảng phục vụ asset TRƯỚC kh
 
 ### Build và test trên Windows (không cần Docker)
 
-Mọi thứ chạy native (PowerShell hoặc Git Bash). Cần có: Rust stable với target `wasm32-unknown-unknown` (`rust-toolchain.toml` tự chọn), `cargo install --locked wasm-pack worker-build cargo-deny`, Node.js 22 trở lên, và `wrangler` (npm) để chạy Worker local. Nên đặt thư mục build trên ổ nhanh, ví dụ `CARGO_TARGET_DIR=C:/cargo-target/image-forge`.
+Mọi thứ chạy native (PowerShell hoặc Git Bash). Cần có: Rust 1.100.1 với target `wasm32-unknown-unknown` (ghim trong `rust-toolchain.toml`; rustup tự cài khi dùng lần đầu), `cargo install --locked wasm-pack --version 0.15.1`, `cargo install --locked worker-build --version 0.9.0`, `cargo install --locked cargo-deny --version 0.22.3` (các phiên bản CI dùng), Node.js 22 trở lên, và `wrangler` (npm) để chạy Worker local. Nên đặt thư mục build trên ổ nhanh, ví dụ `CARGO_TARGET_DIR=C:/cargo-target/image-forge`.
 
 ```
 cargo fmt --check

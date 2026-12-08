@@ -6,6 +6,12 @@ Thanks for your interest. This is a small project; keep changes small and focuse
 
 Work happens on `dev`; `main` holds released code and is updated from `dev` by the owner. Open pull requests against `dev`. Keep `git pull` merge-based: no rebasing of shared branches, no force pushes.
 
+Dependabot opens its weekly update pull requests against `dev`; its security updates always target the default branch (`main`) and need a merge back into `dev`.
+
+## Toolchain
+
+The Rust toolchain is pinned to an exact version in `rust-toolchain.toml` and in `RUST_TOOLCHAIN` of `.github/workflows/ci.yml`. Bumping it is a manual change: update both files together and run the full checks (new lints can break `-D warnings`). Run `rustup toolchain install <version>` once after a bump.
+
 ## Tests
 
 Before opening a pull request, run:

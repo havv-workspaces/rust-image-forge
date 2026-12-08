@@ -145,7 +145,7 @@ The Worker does not serve static files. The platform serves assets BEFORE the Wo
 
 ### Build and test on Windows (no Docker)
 
-Everything runs natively (PowerShell or Git Bash). Prerequisites: Rust stable with the `wasm32-unknown-unknown` target (`rust-toolchain.toml` selects it), `cargo install --locked wasm-pack worker-build cargo-deny`, Node.js 22 or newer, and `wrangler` (npm) for the local Worker run. Use a fast disk for the build output, for example `CARGO_TARGET_DIR=C:/cargo-target/image-forge`.
+Everything runs natively (PowerShell or Git Bash). Prerequisites: Rust 1.100.1 with the `wasm32-unknown-unknown` target (pinned in `rust-toolchain.toml`; rustup installs it on first use), `cargo install --locked wasm-pack --version 0.15.1`, `cargo install --locked worker-build --version 0.9.0`, `cargo install --locked cargo-deny --version 0.22.3` (the versions CI uses), Node.js 22 or newer, and `wrangler` (npm) for the local Worker run. Use a fast disk for the build output, for example `CARGO_TARGET_DIR=C:/cargo-target/image-forge`.
 
 ```
 cargo fmt --check

@@ -1,4 +1,5 @@
 [toolchain]
-channel = "stable"
+# Exact version, same as RUST_TOOLCHAIN in .github/workflows/ci.yml; bump both by hand.
+channel = "1.100.1"
 targets = ["wasm32-unknown-unknown"]
 components = ["rustfmt", "clippy"]
