@@ -1,0 +1,36 @@
+# LOCAL DEVELOPMENT ONLY: `wrangler dev --local`, `wrangler d1 ... --local`.
+# The production deploy config (assets, routes, the real D1 database id) is owned by the
+# UI repo; never run `wrangler deploy` or any `--remote` command from here.
+#
+# worker-build writes its output to crates/worker/build/ (relative to the crate it builds,
+# not to this file); index.js is the module entry (build/worker/shim.mjs is only a
+# backwards-compatible re-export of it).
+name = "image-forge"
+main = "crates/worker/build/index.js"
+compatibility_date = "2026-12-01"
+
+[build]
+command = "worker-build --release crates/worker"
+watch_dir = ["crates/worker/src", "crates/stats/src"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "image-forge"
+# Placeholder: the owner creates the real database (`wrangler d1 create image-forge`) and
+# puts its id in the deploy config. Local mode does not need a real id.
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations"
+
+[triggers]
+# Daily cleanup of rows older than 7 days (CLEANUP_SQL).
+crons = ["17 3 * * *"]
+
+# No Workers Logs, traces or request sampling: the Worker logs nothing by design.
+[observability]
+enabled = false
+
+# Static assets are served by the UI repo's deploy config. Shape, for reference:
+# [assets]
+# directory = "dist"
+# binding = "ASSETS"
+# run_worker_first = ["/api/*"]

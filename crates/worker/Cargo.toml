@@ -9,4 +9,9 @@ publish = false
 [lib]
 crate-type = ["cdylib"]
 
+# Deliberately no build.rs: the 2 GiB `--max-memory` link argument belongs to the browser
+# package only (crates/wasm/build.rs); a Worker isolate has 128 MB.
 [dependencies]
+image-forge-stats = { path = "../stats" }
+worker = { version = "0.9", features = ["d1"] }
+futures-util = { version = "0.3", default-features = false }

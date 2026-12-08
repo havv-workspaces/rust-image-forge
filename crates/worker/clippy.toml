@@ -1,0 +1,20 @@
+# The Worker must not log anything and must not read request metadata: no IP, user agent,
+# referrer, origin or `cf` object may be looked at, stored or forwarded. The two
+# exceptions (Content-Length for the body cap, the raw URL for assets) carry an explicit
+# `#[allow]`.
+disallowed-macros = [
+    { path = "std::print", reason = "no logging in the Worker" },
+    { path = "std::println", reason = "no logging in the Worker" },
+    { path = "std::eprint", reason = "no logging in the Worker" },
+    { path = "std::eprintln", reason = "no logging in the Worker" },
+    { path = "std::dbg", reason = "no logging in the Worker" },
+    { path = "worker_sys::console_log", reason = "no logging in the Worker" },
+    { path = "worker_sys::console_error", reason = "no logging in the Worker" },
+    { path = "worker_sys::console_warn", reason = "no logging in the Worker" },
+    { path = "worker_sys::console_debug", reason = "no logging in the Worker" },
+]
+disallowed-methods = [
+    { path = "worker::Request::headers", reason = "request headers may identify the user" },
+    { path = "worker::Request::cf", reason = "the cf object carries location and network data" },
+    { path = "worker::Request::inner", reason = "the raw request exposes headers and cf" },
+]
