@@ -13,7 +13,7 @@ crate-type = ["rlib"]
 thiserror = "2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "tga", "qoi", "pnm", "avif"] }
 roxmltree = "0.20"
-svgtypes = { version = "0.15", default-features = false }
+svgtypes = { version = "0.16", default-features = false }
 qcms = { version = "0.3", default-features = false }
 resvg = { version = "=0.45.1", default-features = false }
 serde = { version = "1", features = ["derive"] }
