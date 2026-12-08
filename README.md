@@ -1,6 +1,6 @@
 # image-forge
 
-[![CI](https://github.com/havv-workspaces/image-forge/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/havv-workspaces/image-forge/actions/workflows/ci.yml)
+[![CI](https://github.com/havv-workspaces/rust-image-forge/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/havv-workspaces/rust-image-forge/actions/workflows/ci.yml)
 
 A free, in-browser image converter: a Rust core compiled to WebAssembly, plus a small Cloudflare Worker for anonymous daily counters. Licensed under the MIT licence.
 

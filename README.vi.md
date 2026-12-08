@@ -1,6 +1,6 @@
 # image-forge
 
-[![CI](https://github.com/havv-workspaces/image-forge/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/havv-workspaces/image-forge/actions/workflows/ci.yml)
+[![CI](https://github.com/havv-workspaces/rust-image-forge/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/havv-workspaces/rust-image-forge/actions/workflows/ci.yml)
 
 Công cụ chuyển đổi ảnh miễn phí chạy ngay trong trình duyệt: lõi Rust biên dịch sang WebAssembly, kèm một Cloudflare Worker nhỏ để đếm số liệu ẩn danh theo ngày. Giấy phép MIT.
 
