@@ -1,10 +1,7 @@
-# wasm32 build settings (wasm package; the worker crate shares the target).
-# - simd128: every current major browser supports wasm SIMD, so there is no non-SIMD
-#   build in v1.
-# - --max-memory: hard 1 GiB (16384 pages) linear-memory maximum, so a memory bomb fails
-#   inside the worker instead of exhausting the tab. The initial memory stays the default.
+# wasm32 build settings, shared by every crate built for wasm32-unknown-unknown.
+# simd128: every current major browser supports wasm SIMD, so there is no non-SIMD build
+# in v1. A RUSTFLAGS (or CARGO_ENCODED_RUSTFLAGS) environment variable REPLACES these
+# flags; CI must not set it for wasm builds, or must repeat `-C target-feature=+simd128`.
+# The browser package's memory maximum is set in crates/wasm/build.rs.
 [target.wasm32-unknown-unknown]
-rustflags = [
-    "-C", "target-feature=+simd128",
-    "-C", "link-arg=--max-memory=1073741824",
-]
+rustflags = ["-C", "target-feature=+simd128"]

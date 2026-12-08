@@ -8,13 +8,13 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 use image_forge_core::{ForgeError, Format, Limits, Options};
-use js_sys::Uint8Array;
+use js_sys::{Array, ArrayBuffer, JsString, Object, Reflect, Uint8Array, Uint8ClampedArray};
 use serde::{Serialize, Serializer};
 use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen(typescript_custom_section)]
 const TS_TYPES: &str = r#"
-/** Conversion options (camelCase JSON of the core `Options`). Missing fields take defaults. */
+/** Conversion options (camelCase JSON of the core `Options`): a plain object with a string `target`; other missing fields take defaults. */
 export interface Options {
   /** Output format name (`jpeg`/`jpg`, `png`, `webp`, `avif`, `gif`, `bmp`, `ico`, `tiff`/`tif`, `tga`, `qoi`, `pnm`). */
   target: string;
@@ -51,9 +51,12 @@ export interface Prepared {
 }
 "#;
 
-/// Thrown when the options object does not match `Options`. Fixed: serde's text can
-/// echo values from the input.
+/// Thrown when the options object does not match `Options`. Fixed: serde's text, and
+/// anything a getter throws, can echo values from the input.
 const BAD_OPTIONS: &str = "bad_options";
+
+/// Longest accepted `target` string (UTF-16 units); format names are a few characters.
+const MAX_TARGET_LEN: u32 = 64;
 
 /// Every failure is reported as one of these fixed codes.
 type Code = &'static str;
@@ -62,13 +65,141 @@ fn throw(code: Code) -> JsError {
     JsError::new(code)
 }
 
-fn options(value: JsValue) -> Result<Options, Code> {
-    // serde-wasm-bindgen reads any object's own keys as struct fields, so an array would
-    // silently mean "all defaults"; refuse it like every other non-object.
-    if js_sys::Array::is_array(&value) {
+fn corrupt(what: &'static str) -> Code {
+    ForgeError::Corrupt(what).code()
+}
+
+/// Read `options` into core `Options` without ever running serde on the caller's object.
+///
+/// The value must be a plain object (prototype `Object.prototype` or `null`) with a string
+/// `target`. Only the known keys are read, each through `Reflect.get` (a throwing getter or
+/// proxy trap is caught), type-checked, and copied into a fresh object that serde then
+/// deserialises (integer and range checks). Every failure is `bad_options`.
+fn options(value: &JsValue) -> Result<Options, Code> {
+    let bad = |_| BAD_OPTIONS;
+    if !value.is_object() {
         return Err(BAD_OPTIONS);
     }
-    serde_wasm_bindgen::from_value(value).map_err(|_| BAD_OPTIONS)
+    let clean = Object::new();
+    let plain = Reflect::get_prototype_of(&clean).map_err(bad)?;
+    let proto = Reflect::get_prototype_of(value).map_err(bad)?;
+    if !(proto.is_null() || JsValue::from(proto) == JsValue::from(plain)) {
+        return Err(BAD_OPTIONS);
+    }
+    let get = |key: &str| Reflect::get(value, &JsValue::from_str(key)).map_err(bad);
+    let set = |key: &str, v: &JsValue| {
+        Reflect::set(&clean, &JsValue::from_str(key), v)
+            .map_err(bad)
+            .map(drop)
+    };
+
+    let target = get("target")?;
+    let short = target
+        .dyn_ref::<JsString>()
+        .is_some_and(|s| s.length() <= MAX_TARGET_LEN);
+    if !short {
+        return Err(BAD_OPTIONS);
+    }
+    set("target", &target)?;
+
+    for key in ["quality", "maxWidth", "maxHeight", "svgWidth"] {
+        let v = get(key)?;
+        if v.is_undefined() {
+            continue;
+        }
+        if !(v.is_null() || v.as_f64().is_some()) {
+            return Err(BAD_OPTIONS);
+        }
+        set(key, &v)?;
+    }
+
+    let background = get("background")?;
+    if !background.is_undefined() {
+        if !background.is_object() {
+            return Err(BAD_OPTIONS);
+        }
+        let array_proto = Reflect::get_prototype_of(&Array::new()).map_err(bad)?;
+        let proto = Reflect::get_prototype_of(&background).map_err(bad)?;
+        if JsValue::from(proto) != JsValue::from(array_proto) {
+            return Err(BAD_OPTIONS);
+        }
+        let item = |key: &JsValue| Reflect::get(&background, key).map_err(bad);
+        if item(&JsValue::from_str("length"))?.as_f64() != Some(3.0) {
+            return Err(BAD_OPTIONS);
+        }
+        let rgb = Array::new();
+        for i in 0..3u32 {
+            let c = item(&JsValue::from(i))?;
+            if c.as_f64().is_none() {
+                return Err(BAD_OPTIONS);
+            }
+            rgb.push(&c);
+        }
+        set("background", &rgb)?;
+    }
+
+    serde_wasm_bindgen::from_value(clean.into()).map_err(|_| BAD_OPTIONS)
+}
+
+/// A real `Uint8Array`, or a `Uint8ClampedArray` (what `ImageData.data` is). Anything
+/// else, including objects that only look like one, is `corrupt`.
+fn byte_array(value: &JsValue) -> Result<Uint8Array, Code> {
+    // `isView` checks the internal slot first, so `instanceof` (which wasm-bindgen wraps in
+    // try/catch) only ever runs on genuine typed arrays.
+    let bytes = ArrayBuffer::is_view(value)
+        && (value.is_instance_of::<Uint8Array>() || value.is_instance_of::<Uint8ClampedArray>());
+    if !bytes {
+        return Err(corrupt("input is not a byte array"));
+    }
+    Ok(value.clone().unchecked_into())
+}
+
+/// Copy exactly `len` bytes of `src` into wasm memory, `len` having been read once and
+/// validated by the caller. The copy goes through a fresh `subarray`, whose length is the
+/// real one even if `src` reports a different `length`; a mismatch is `corrupt`, never the
+/// length assertion inside `copy_to`. An allocation failure is `too_large`, not an abort.
+fn copy_in(src: &Uint8Array, len: u32) -> Result<Vec<u8>, Code> {
+    let view = src.subarray(0, len);
+    if view.length() != len {
+        return Err(corrupt("byte array length changed"));
+    }
+    let too_large = ForgeError::TooLarge {
+        bytes: u64::from(len),
+    }
+    .code();
+    let n = usize::try_from(len).map_err(|_| too_large)?;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(n).map_err(|_| too_large)?;
+    buf.resize(n, 0);
+    view.copy_to(&mut buf);
+    Ok(buf)
+}
+
+/// Image bytes from JS: the length is checked against `max_bytes` BEFORE anything is
+/// copied into wasm memory, so an oversized file costs no wasm memory at all.
+fn read_input(value: &JsValue, limits: &Limits) -> Result<Vec<u8>, Code> {
+    let src = byte_array(value)?;
+    let len = src.length();
+    if u64::from(len) > limits.max_bytes {
+        return Err(ForgeError::TooLarge {
+            bytes: u64::from(len),
+        }
+        .code());
+    }
+    copy_in(&src, len)
+}
+
+/// A JS number that is an integer in `0..=u32::MAX`; anything else (NaN, infinities,
+/// negatives, fractions, strings, BigInt) is `corrupt` rather than `>>> 0`-coerced.
+fn dimension(value: &JsValue) -> Result<u32, Code> {
+    dimension_from(value.as_f64())
+}
+
+fn dimension_from(n: Option<f64>) -> Result<u32, Code> {
+    match n {
+        Some(f) if f.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(&f) => Ok(f as u32),
+        _ => Err(corrupt("image dimension is not a valid integer")),
+    }
 }
 
 /// Serialise a result object; plain JS objects, byte slices as `Uint8Array`.
@@ -133,15 +264,17 @@ fn format_list() -> Vec<FormatInfo> {
 pub fn formats() -> JsValue {
     // `FormatInfo` holds only strings and bools; serialisation cannot fail, and if it
     // somehow did, an empty list is safer than a throw from a function that takes no input.
-    to_js(&format_list()).unwrap_or_else(|_| js_sys::Array::new().into())
+    to_js(&format_list()).unwrap_or_else(|_| Array::new().into())
 }
 
 /// Format and size from the header only (no pixel decode).
 #[wasm_bindgen(unchecked_return_type = "ProbeResult")]
 pub fn probe(
-    #[wasm_bindgen(unchecked_param_type = "Uint8Array")] bytes: &[u8],
+    #[wasm_bindgen(unchecked_param_type = "Uint8Array")] bytes: &JsValue,
 ) -> Result<JsValue, JsError> {
-    let p = image_forge_core::probe(bytes, &Limits::default()).map_err(|e| throw(e.code()))?;
+    let limits = Limits::default();
+    let bytes = read_input(bytes, &limits).map_err(throw)?;
+    let p = image_forge_core::probe(&bytes, &limits).map_err(|e| throw(e.code()))?;
     to_js(&ProbeResult {
         format: p.format.name(),
         width: p.width,
@@ -154,23 +287,27 @@ pub fn probe(
 /// Decode, orient, colour-manage, resize and encode to `options.target`.
 #[wasm_bindgen]
 pub fn convert(
-    #[wasm_bindgen(unchecked_param_type = "Uint8Array")] bytes: &[u8],
-    #[wasm_bindgen(unchecked_param_type = "Options")] options: JsValue,
+    #[wasm_bindgen(unchecked_param_type = "Uint8Array")] bytes: &JsValue,
+    #[wasm_bindgen(unchecked_param_type = "Options")] options: &JsValue,
 ) -> Result<Vec<u8>, JsError> {
     let opts = self::options(options).map_err(throw)?;
-    image_forge_core::convert(bytes, &opts, &Limits::default()).map_err(|e| throw(e.code()))
+    let limits = Limits::default();
+    let bytes = read_input(bytes, &limits).map_err(throw)?;
+    image_forge_core::convert(&bytes, &opts, &limits).map_err(|e| throw(e.code()))
 }
 
 /// Decode, orient, colour-manage and resize, returning RGBA8 pixels (for encoders the
 /// browser provides, such as lossy WebP through `OffscreenCanvas`).
 #[wasm_bindgen(unchecked_return_type = "Prepared")]
 pub fn prepare(
-    #[wasm_bindgen(unchecked_param_type = "Uint8Array")] bytes: &[u8],
-    #[wasm_bindgen(unchecked_param_type = "Options")] options: JsValue,
+    #[wasm_bindgen(unchecked_param_type = "Uint8Array")] bytes: &JsValue,
+    #[wasm_bindgen(unchecked_param_type = "Options")] options: &JsValue,
 ) -> Result<JsValue, JsError> {
     let opts = self::options(options).map_err(throw)?;
-    let img =
-        image_forge_core::prepare(bytes, &opts, &Limits::default()).map_err(|e| throw(e.code()))?;
+    let limits = Limits::default();
+    let bytes = read_input(bytes, &limits).map_err(throw)?;
+    let img = image_forge_core::prepare(&bytes, &opts, &limits).map_err(|e| throw(e.code()))?;
+    drop(bytes);
     to_js(&Prepared {
         width: img.width(),
         height: img.height(),
@@ -184,13 +321,13 @@ pub fn prepare(
 /// `width * height * 4` (`corrupt`). Returns the byte length.
 fn rgba_len(len: u64, width: u32, height: u32, limits: &Limits) -> Result<usize, Code> {
     if width == 0 || height == 0 {
-        return Err(ForgeError::Corrupt("image has a zero dimension").code());
+        return Err(corrupt("image has a zero dimension"));
     }
     let pixels = u64::from(width) * u64::from(height); // < 2^64: no overflow
     if pixels > limits.max_pixels {
         return Err(ForgeError::TooManyPixels { pixels }.code());
     }
-    let mismatch = ForgeError::Corrupt("rgba buffer size mismatch").code();
+    let mismatch = corrupt("rgba buffer size mismatch");
     let expected = pixels.checked_mul(4).ok_or(mismatch)?;
     if len != expected {
         return Err(mismatch);
@@ -199,30 +336,25 @@ fn rgba_len(len: u64, width: u32, height: u32, limits: &Limits) -> Result<usize,
     usize::try_from(expected).map_err(|_| ForgeError::TooLarge { bytes: expected }.code())
 }
 
-/// Copy a validated JS buffer into wasm memory. An allocation failure is reported as
-/// `too_large` instead of aborting the module.
-fn copy_in(src: &Uint8Array, len: usize) -> Result<Vec<u8>, Code> {
-    let mut buf = Vec::new();
-    buf.try_reserve_exact(len)
-        .map_err(|_| ForgeError::TooLarge { bytes: len as u64 }.code())?;
-    buf.resize(len, 0);
-    src.copy_to(&mut buf);
-    Ok(buf)
-}
-
 /// Encode pixels the browser decoded (AVIF input). `rgba` is straight-alpha RGBA8,
 /// `width * height * 4` bytes (an `ImageData.data` `Uint8ClampedArray` also works).
 #[wasm_bindgen(js_name = convertRgba)]
 pub fn convert_rgba(
-    rgba: &Uint8Array,
-    width: u32,
-    height: u32,
-    #[wasm_bindgen(unchecked_param_type = "Options")] options: JsValue,
+    #[wasm_bindgen(unchecked_param_type = "Uint8Array")] rgba: &JsValue,
+    #[wasm_bindgen(unchecked_param_type = "number")] width: &JsValue,
+    #[wasm_bindgen(unchecked_param_type = "number")] height: &JsValue,
+    #[wasm_bindgen(unchecked_param_type = "Options")] options: &JsValue,
 ) -> Result<Vec<u8>, JsError> {
     let opts = self::options(options).map_err(throw)?;
     let limits = Limits::default();
-    let len = rgba_len(u64::from(rgba.length()), width, height, &limits).map_err(throw)?;
-    let pixels = copy_in(rgba, len).map_err(throw)?;
+    let src = byte_array(rgba).map_err(throw)?;
+    let (width, height) = (
+        dimension(width).map_err(throw)?,
+        dimension(height).map_err(throw)?,
+    );
+    let len = src.length(); // read once
+    rgba_len(u64::from(len), width, height, &limits).map_err(throw)?;
+    let pixels = copy_in(&src, len).map_err(throw)?;
     let img = image_forge_core::prepare_rgba(pixels, width, height, &opts, &limits)
         .map_err(|e| throw(e.code()))?;
     image_forge_core::encode(&img, &opts).map_err(|e| throw(e.code()))
@@ -257,6 +389,24 @@ mod tests {
             max_pixels: u64::MAX,
         };
         assert_eq!(rgba_len(0, u32::MAX, u32::MAX, &open), Err("corrupt"));
+    }
+
+    #[test]
+    fn dimensions_must_be_u32_integers() {
+        assert_eq!(dimension_from(Some(0.0)), Ok(0));
+        assert_eq!(dimension_from(Some(7071.0)), Ok(7071));
+        assert_eq!(dimension_from(Some(4_294_967_295.0)), Ok(u32::MAX));
+        for bad in [
+            None,
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+            Some(-1.0),
+            Some(-0.5),
+            Some(1.5),
+            Some(4_294_967_296.0),
+        ] {
+            assert_eq!(dimension_from(bad), Err("corrupt"), "{bad:?}");
+        }
     }
 
     #[test]

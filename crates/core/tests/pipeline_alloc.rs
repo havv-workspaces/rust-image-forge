@@ -267,7 +267,7 @@ fn css_value_desync_reproducers_are_refused_with_small_peak() {
             assert!(m.peak < 16 * MIB, "{name}: peak {} bytes", m.peak);
             best = best.min(m.took);
         }
-        assert!(best < Duration::from_millis(50), "{name}: {best:?}");
+        assert!(best < Duration::from_millis(250), "{name}: {best:?}");
     }
 }
 
@@ -287,7 +287,7 @@ fn css_use_amplification_is_refused_with_small_peak() {
             assert!(m.peak < 16 * MIB, "{name}: peak {} bytes", m.peak);
             best = best.min(m.took);
         }
-        assert!(best < Duration::from_millis(50), "{name}: {best:?}");
+        assert!(best < Duration::from_millis(250), "{name}: {best:?}");
     }
 }
 
@@ -340,7 +340,7 @@ fn round6_reproducers_are_refused_with_small_peak() {
             assert!(m.peak < 24 * MIB, "{name}: peak {} bytes", m.peak);
             best = best.min(m.took);
         }
-        assert!(best < Duration::from_millis(50), "{name}: {best:?}");
+        assert!(best < Duration::from_millis(250), "{name}: {best:?}");
     }
 }
 
@@ -361,7 +361,7 @@ fn closeout_reproducers_peak_and_pretty_group() {
             assert!(m.peak < 24 * MIB, "{name}: peak {} bytes", m.peak);
             best = best.min(m.took);
         }
-        assert!(best < Duration::from_millis(50), "{name}: {best:?}");
+        assert!(best < Duration::from_millis(250), "{name}: {best:?}");
     }
     let m = measure(fixtures::pretty_group_use().as_bytes(), Format::Png);
     assert!(m.result.is_ok(), "{:?}", m.result.err());

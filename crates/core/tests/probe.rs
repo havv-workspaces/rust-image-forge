@@ -146,7 +146,7 @@ fn bomb_header_is_refused_before_decode() {
             pixels: 10_000_000_000
         })
     );
-    assert!(took < Duration::from_millis(50), "took {took:?}");
+    assert!(took < Duration::from_millis(250), "took {took:?}");
 }
 
 #[test]

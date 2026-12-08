@@ -37,15 +37,25 @@ Build bằng `wasm-pack build crates/wasm --target web --release`; kiểu TypeSc
 - `convert(bytes, options): Uint8Array`
 - `prepare(bytes, options): { width, height, rgba }`: điểm ảnh RGBA8 sRGB, dùng cho bộ mã hoá của trình duyệt (WebP có nén mất dữ liệu qua `OffscreenCanvas`).
 - `convertRgba(rgba, width, height, options): Uint8Array`: `rgba` phải dài đúng `width * height * 4` byte.
-- `options` có dạng `{ target, quality?, maxWidth?, maxHeight?, background?, svgWidth? }`.
+- `bytes` và `rgba` phải là `Uint8Array` (hoặc `Uint8ClampedArray`); kiểu khác bị coi là `corrupt`. Tệp lớn hơn 50 MB bị từ chối trước khi được chép vào bộ nhớ wasm. `width` và `height` phải là số nguyên.
+- `options` là một object thuần `{ target, quality?, maxWidth?, maxHeight?, background?, svgWidth? }`; bắt buộc có `target`.
 - Khi lỗi, hàm ném ra một `Error` có `message` là một mã cố định: `too_large`, `too_many_pixels`, `unknown_format`, `unsupported`, `corrupt`, `encode_failed`, hoặc `bad_options` (đối tượng options sai cấu trúc hoặc sai kiểu). Thông báo lỗi không bao giờ chứa dữ liệu đầu vào.
-- Giới hạn cố định: 50 MB mỗi tệp, 50 megapixel mỗi ảnh. Bộ nhớ của module tối đa 1 GiB: nếu một lần chuyển đổi vẫn hết bộ nhớ, lời gọi ném ra `WebAssembly.RuntimeError` (trap) và nên bỏ instance module đó.
+- Giới hạn cố định: 50 MB mỗi tệp, 50 megapixel mỗi ảnh.
+
+### Bộ nhớ và tốc độ
+
+- Bộ nhớ tuyến tính của module tối đa 2 GiB. Chuyển một ảnh nhiễu 50 megapixel sang PNG cần khoảng 1,2 GiB (đo bằng Node: 19.685 trang).
+- Nếu một lần chuyển đổi hết bộ nhớ, lời gọi ném ra `WebAssembly.RuntimeError` (trap). Hãy bỏ instance module đó (worker) và tạo instance mới.
+- Bộ nhớ wasm không bao giờ co lại. Một instance đã chạy một lần chuyển đổi 50 megapixel sẽ giữ lượng bộ nhớ đó, và nhiều lần chuyển đổi lớn liên tiếp trong cùng instance vẫn có thể bị trap. Ứng dụng web thay worker sau mỗi việc lớn.
+- Trình duyệt có thể từ chối tăng bộ nhớ ở mức thấp hơn nhiều so với 2 GiB, nhất là Safari trên iOS và thiết bị ít RAM. Khi đó sẽ có `RangeError` hoặc trap; ứng dụng báo "hết bộ nhớ" và gợi ý thu nhỏ ảnh.
+- Mã hoá AVIF chậm: khoảng 3 giây cho mỗi megapixel trong một lần đo bằng Node trên máy để bàn, nên một ảnh AVIF 16 megapixel mất khoảng 50 giây.
 
 ## Phát triển
 
 - Test native: `cargo test --workspace`
-- Gói wasm: `wasm-pack build crates/wasm --target web --release` (kết quả ở `crates/wasm/pkg/`). Bản wasm dùng SIMD (`simd128`, đặt trong `.cargo/config.toml`), giới hạn bộ nhớ tuyến tính ở 1 GiB (`--max-memory`, cùng tệp), và wasm-pack chạy `wasm-opt -O3`.
-- Test wasm: `wasm-pack test --node crates/wasm` (thêm `--release` để build tối ưu). Các test chỉ dùng byte nên chạy được bằng Node.
-- Kích thước gói, đo ngày 2026-12-08 (phiên bản 0.1.0, Rust 1.100.1, wasm-bindgen 0.2.130, wasm-opt version 130): `image_forge_wasm_bg.wasm` nặng 3.297.401 byte, còn 1.190.258 byte khi nén gzip (mức mặc định).
+- Gói wasm: `wasm-pack build crates/wasm --target web --release` (kết quả ở `crates/wasm/pkg/`). Bản wasm dùng SIMD (`simd128`, đặt trong `.cargo/config.toml`), `crates/wasm/build.rs` giới hạn bộ nhớ tuyến tính ở 2 GiB (`--max-memory`), và wasm-pack chạy `wasm-opt -O3`. Biến môi trường `RUSTFLAGS` hoặc `CARGO_ENCODED_RUSTFLAGS` sẽ thay thế các cờ trong `.cargo/config.toml`: đừng đặt biến này khi build wasm, hoặc phải thêm `-C target-feature=+simd128` vào đó.
+- Test wasm: `wasm-pack test --node --release crates/wasm` (không có `--release` thì test 50 megapixel bị bỏ qua vì quá chậm). Các test chỉ dùng byte nên chạy được bằng Node.
+- Test gói JS, sau khi build release: `node --test crates/wasm/tests/glue.test.mjs`. Các test này cũng kiểm tra module đã build có giới hạn 2 GiB và được biên dịch với SIMD.
+- Kích thước gói, đo ngày 2026-12-08 (phiên bản 0.1.0, Rust 1.100.1, wasm-bindgen 0.2.130, wasm-opt version 130): `image_forge_wasm_bg.wasm` nặng 3.303.005 byte, còn 1.192.118 byte khi nén gzip (mức mặc định).
 
 English version: [README.md](README.md)

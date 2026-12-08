@@ -37,15 +37,25 @@ Built with `wasm-pack build crates/wasm --target web --release`; TypeScript type
 - `convert(bytes, options): Uint8Array`
 - `prepare(bytes, options): { width, height, rgba }`: RGBA8 sRGB pixels, for encoders the browser provides (lossy WebP through `OffscreenCanvas`).
 - `convertRgba(rgba, width, height, options): Uint8Array`: `rgba` must be exactly `width * height * 4` bytes.
-- `options` is `{ target, quality?, maxWidth?, maxHeight?, background?, svgWidth? }`.
+- `bytes` and `rgba` must be a `Uint8Array` (or `Uint8ClampedArray`); anything else is `corrupt`. A file over 50 MB is refused before it is copied into wasm memory. `width` and `height` must be integers.
+- `options` is a plain object `{ target, quality?, maxWidth?, maxHeight?, background?, svgWidth? }`; `target` is required.
 - Errors throw an `Error` whose `message` is a fixed code: `too_large`, `too_many_pixels`, `unknown_format`, `unsupported`, `corrupt`, `encode_failed`, or `bad_options` (the options object has the wrong shape or types). Messages never contain input data.
-- Limits are fixed: 50 MB per file, 50 megapixels per image. The module's memory is capped at 1 GiB: if a conversion still runs out of memory, the call throws a `WebAssembly.RuntimeError` (a trap) and that module instance should be discarded.
+- Limits are fixed: 50 MB per file, 50 megapixels per image.
+
+### Memory and speed
+
+- The module's linear memory is capped at 2 GiB. A 50-megapixel conversion of a noisy photo to PNG needs about 1.2 GiB (measured in Node: 19,685 pages).
+- If a conversion runs out of memory, the call throws a `WebAssembly.RuntimeError` (a trap). Discard that module instance (worker) and start a new one.
+- wasm memory never shrinks. An instance that has run a 50-megapixel conversion keeps that memory, and repeated large conversions in the same instance can still trap. The web app replaces a worker after a large job.
+- Browsers may refuse to grow memory far below 2 GiB, especially iOS Safari and low-memory devices. This shows up as a `RangeError` or a trap; the app reports "out of memory" and suggests resizing the image.
+- AVIF encoding is slow: about 3 seconds per megapixel in one Node measurement on a desktop, so a 16-megapixel AVIF takes about 50 seconds.
 
 ## Development
 
 - Native tests: `cargo test --workspace`
-- wasm package: `wasm-pack build crates/wasm --target web --release` (output in `crates/wasm/pkg/`). The wasm build uses SIMD (`simd128`, set in `.cargo/config.toml`), caps linear memory at 1 GiB (`--max-memory`, same file), and wasm-pack runs `wasm-opt -O3`.
-- wasm tests: `wasm-pack test --node crates/wasm` (add `--release` for an optimised build). The tests only use bytes, so they run under Node.
-- Package size, measured on 2026-12-08 (version 0.1.0, Rust 1.100.1, wasm-bindgen 0.2.130, wasm-opt version 130): `image_forge_wasm_bg.wasm` is 3,297,401 bytes, 1,190,258 bytes with gzip (default level).
+- wasm package: `wasm-pack build crates/wasm --target web --release` (output in `crates/wasm/pkg/`). The wasm build uses SIMD (`simd128`, set in `.cargo/config.toml`), `crates/wasm/build.rs` caps linear memory at 2 GiB (`--max-memory`), and wasm-pack runs `wasm-opt -O3`. A `RUSTFLAGS` or `CARGO_ENCODED_RUSTFLAGS` environment variable replaces the flags in `.cargo/config.toml`: do not set it for wasm builds, or include `-C target-feature=+simd128` in it.
+- wasm tests: `wasm-pack test --node --release crates/wasm` (without `--release` the 50-megapixel test is skipped as too slow). The tests only use bytes, so they run under Node.
+- JS package tests, after the release build: `node --test crates/wasm/tests/glue.test.mjs`. They also check that the built module has the 2 GiB maximum and was compiled with SIMD.
+- Package size, measured on 2026-12-08 (version 0.1.0, Rust 1.100.1, wasm-bindgen 0.2.130, wasm-opt version 130): `image_forge_wasm_bg.wasm` is 3,303,005 bytes, 1,192,118 bytes with gzip (default level).
 
 Vietnamese version: [README.vi.md](README.vi.md)

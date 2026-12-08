@@ -6,10 +6,31 @@
 #[path = "../../core/tests/fixtures.rs"]
 mod fixtures;
 
-use image_forge_wasm::{convert, convert_rgba, formats, prepare, probe};
+use image_forge_wasm::{self as api, formats};
 use js_sys::{Array, Reflect, Uint8Array};
 use wasm_bindgen::{JsCast, JsError, JsValue};
 use wasm_bindgen_test::{console_log, wasm_bindgen_test};
+
+/// Byte input as JS passes it: a `Uint8Array` in the JS heap, copied in by the binding.
+fn u8a(bytes: &[u8]) -> JsValue {
+    Uint8Array::from(bytes).into()
+}
+
+fn convert(bytes: &[u8], options: JsValue) -> Result<Vec<u8>, JsError> {
+    api::convert(&u8a(bytes), &options)
+}
+
+fn prepare(bytes: &[u8], options: JsValue) -> Result<JsValue, JsError> {
+    api::prepare(&u8a(bytes), &options)
+}
+
+fn probe(bytes: &[u8]) -> Result<JsValue, JsError> {
+    api::probe(&u8a(bytes))
+}
+
+fn convert_rgba(rgba: &Uint8Array, w: u32, h: u32, options: JsValue) -> Result<Vec<u8>, JsError> {
+    api::convert_rgba(rgba.as_ref(), &w.into(), &h.into(), &options)
+}
 
 fn opts(json: &str) -> JsValue {
     js_sys::JSON::parse(json).unwrap()
@@ -257,13 +278,13 @@ fn oversized_input_is_too_large() {
     assert_eq!(message(e), "too_large");
 }
 
-/// The module's linear memory has a hard maximum of 1 GiB (16384 pages), set at link time
-/// in `.cargo/config.toml`. Neither check below commits any memory: both requests are
+/// The module's linear memory has a hard maximum of 2 GiB (32768 pages), set at link time
+/// by `crates/wasm/build.rs`. Neither check below commits any memory: both requests are
 /// refused up front because they exceed the maximum.
 #[wasm_bindgen_test]
-fn memory_maximum_is_1_gib() {
+fn memory_maximum_is_2_gib() {
     const PAGE: f64 = 65_536.0;
-    const MAX_PAGES: f64 = 16_384.0;
+    const MAX_PAGES: f64 = 32_768.0;
     let memory = wasm_bindgen::memory();
     let buffer = get(&memory, "buffer");
     let pages = get(&buffer, "byteLength").as_f64().unwrap() / PAGE;
@@ -271,18 +292,63 @@ fn memory_maximum_is_1_gib() {
     // JS side: growing one page past the maximum throws a RangeError.
     let grow: js_sys::Function = get(&memory, "grow").dyn_into().unwrap();
     let past = Array::of1(&JsValue::from_f64(MAX_PAGES - pages + 1.0));
-    let err = Reflect::apply(&grow, &memory, &past).expect_err("grow past 1 GiB must throw");
+    let err = Reflect::apply(&grow, &memory, &past).expect_err("grow past 2 GiB must throw");
     assert!(err.is_instance_of::<js_sys::RangeError>(), "{err:?}");
     // Rust side: the allocator's memory.grow returns -1, so a fallible reservation over
-    // 1 GiB fails (an infallible one would abort: RuntimeError "unreachable").
+    // 2 GiB fails (an infallible one would abort: RuntimeError "unreachable").
     // `black_box` keeps LLVM from eliding the allocation (and assuming it succeeded).
     use std::hint::black_box;
     let mut v: Vec<u8> = Vec::new();
-    let over = v.try_reserve_exact(black_box((1 << 30) + 1));
+    let over = v.try_reserve_exact(black_box((1 << 31) + 1));
     black_box(&v);
     assert!(over.is_err());
     // Ordinary allocations still work.
     let ok = v.try_reserve_exact(black_box(16 << 20));
     black_box(&v);
     assert!(ok.is_ok());
+}
+
+/// The largest legitimate input: a 7071x7071 (49,999,041 px) high-entropy JPEG (q30,
+/// about 28 MB) converts to PNG without trapping. Decode (RGB + RGBA) plus a PNG of noise
+/// needs more than 1 GiB of linear memory, hence the 2 GiB maximum.
+///
+/// Release only (debug wasm is far too slow): `wasm-pack test --node --release crates/wasm`.
+#[wasm_bindgen_test]
+#[cfg_attr(debug_assertions, ignore)]
+fn max_size_noise_jpeg_converts_to_png() {
+    use image::ImageEncoder;
+    use image::codecs::jpeg::JpegEncoder;
+    const SIDE: u32 = 7071;
+    let t0 = js_sys::Date::now();
+    let jpeg = {
+        let mut rgb = vec![0u8; (SIDE * SIDE * 3) as usize];
+        let mut s: u32 = 12345;
+        for b in &mut rgb {
+            s = s.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            *b = (s >> 24) as u8;
+        }
+        let mut out = Vec::new();
+        JpegEncoder::new_with_quality(&mut out, 30)
+            .write_image(&rgb, SIDE, SIDE, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        u8a(&out) // generation buffers are freed here; only the JS copy is kept
+    };
+    let len = jpeg.unchecked_ref::<Uint8Array>().length();
+    assert!(len < 52_428_800, "{len}");
+    let t1 = js_sys::Date::now();
+    let png = api::convert(&jpeg, &opts(r#"{"target":"png"}"#)).unwrap();
+    let t2 = js_sys::Date::now();
+    let pages = get(&get(&wasm_bindgen::memory(), "buffer"), "byteLength")
+        .as_f64()
+        .unwrap()
+        / 65_536.0;
+    console_log!(
+        "50 MP noise jpeg {} bytes (generated in {} ms) -> png {} bytes in {} ms; memory {} pages",
+        len,
+        t1 - t0,
+        png.len(),
+        t2 - t1,
+        pages
+    );
+    assert_eq!(&png[..4], &[0x89, b'P', b'N', b'G']);
 }
