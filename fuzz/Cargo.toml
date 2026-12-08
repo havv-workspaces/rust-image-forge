@@ -1,0 +1,46 @@
+[package]
+name = "image-forge-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Separate cargo-fuzz crate: NOT a member of the root workspace, so `cargo test
+# --workspace` never builds it (it needs nightly + libFuzzer). The empty table below
+# makes cargo treat this directory as its own workspace root.
+[workspace]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+image-forge-core = { path = "../crates/core" }
+image-forge-stats = { path = "../crates/stats" }
+
+[[bin]]
+name = "probe"
+path = "fuzz_targets/probe.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "convert"
+path = "fuzz_targets/convert.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stats_parse_events"
+path = "fuzz_targets/stats_parse_events.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "seed"
+path = "src/bin/seed.rs"
+test = false
+doc = false
+bench = false

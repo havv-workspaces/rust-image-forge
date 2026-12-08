@@ -372,3 +372,25 @@ fn closeout_reproducers_peak_and_pretty_group() {
         m.took
     );
 }
+
+/// Measurement only: a 50 MP-class input (8000x6000 = 48 MP, just under the default
+/// 50 MP limit). `cargo test --release --test pipeline_alloc -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn measure_8000x6000_jpeg_to_png_and_jpeg() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let jpg = fixtures::jpeg(8000, 6000, 85);
+    for target in [Format::Png, Format::Jpeg] {
+        let m = measure(&jpg, target);
+        let out = m.result.unwrap();
+        println!(
+            "8000x6000 JPEG ({} bytes) -> {} ({} bytes): peak {:.1} MiB, {} allocations, {:?}",
+            jpg.len(),
+            target.name(),
+            out.len(),
+            m.peak as f64 / MIB as f64,
+            m.allocs,
+            m.took
+        );
+    }
+}

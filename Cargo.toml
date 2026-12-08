@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/core", "crates/wasm", "crates/stats", "crates/worker"]
+# cargo-fuzz crate: own workspace, needs nightly + libFuzzer (built in CI only).
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.1.0"
