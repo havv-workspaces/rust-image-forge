@@ -9,4 +9,13 @@ publish = false
 [lib]
 crate-type = ["rlib"]
 
+# The format allow-list is a local const (see `FORMATS`) rather than a dependency on
+# image-forge-core: core carries the image codecs and resvg, which must not end up in the
+# worker bundle (3 MB gzip limit). A dev-dependency test keeps the two lists equal.
 [dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+[dev-dependencies]
+image-forge-core = { path = "../core" }

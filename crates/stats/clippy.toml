@@ -1,0 +1,8 @@
+# The log endpoint must not print or log anything (no request data may reach any log).
+disallowed-macros = [
+    { path = "std::print", reason = "no logging in stats" },
+    { path = "std::println", reason = "no logging in stats" },
+    { path = "std::eprint", reason = "no logging in stats" },
+    { path = "std::eprintln", reason = "no logging in stats" },
+    { path = "std::dbg", reason = "no logging in stats" },
+]

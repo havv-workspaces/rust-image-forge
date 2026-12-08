@@ -429,6 +429,12 @@ dependencies = [
 [[package]]
 name = "image-forge-stats"
 version = "0.1.0"
+dependencies = [
+ "image-forge-core",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
 
 [[package]]
 name = "image-forge-wasm"
