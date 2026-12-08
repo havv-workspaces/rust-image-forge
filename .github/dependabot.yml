@@ -1,0 +1,29 @@
+# Weekly dependency updates. Minor and patch updates are grouped into one pull request per
+# ecosystem; major updates arrive as separate pull requests.
+#
+# The `github-actions` entry also bumps the commit SHAs that pin every action in
+# .github/workflows/ (the version tag in the trailing comment is updated with it). Review the
+# diff of such a pull request like any other dependency change.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      cargo-minor-patch:
+        update-types: [minor, patch]
+  - package-ecosystem: cargo
+    directory: /fuzz
+    schedule:
+      interval: weekly
+    groups:
+      fuzz-minor-patch:
+        update-types: [minor, patch]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions-minor-patch:
+        update-types: [minor, patch]

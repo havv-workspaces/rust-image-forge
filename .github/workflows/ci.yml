@@ -1,0 +1,215 @@
+name: ci
+
+# Checks on every push to dev and on pull requests; also called by release.yml (workflow_call)
+# so a release runs exactly the same checks and publishes exactly the artifacts built here.
+#
+# Security posture: read-only token, no secrets, no pull_request_target, every third-party
+# action pinned by commit SHA (Dependabot keeps the pins current), tool versions pinned.
+# Nothing here logs in to Cloudflare or deploys: wrangler only runs with --local.
+on:
+  push:
+    branches: [dev]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_call' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # Every `cargo install` below uses --locked with an exact version.
+  WASM_PACK_VERSION: "0.15.1"
+  WORKER_BUILD_VERSION: "0.9.0"
+  CARGO_DENY_VERSION: "0.22.3"
+  CARGO_FUZZ_VERSION: "0.13.2"
+  WRANGLER_VERSION: "4.171.0"
+  # 2.5 MiB of gzip: the Workers free limit is 3 MB after gzip.
+  WORKER_MAX_GZIP_BYTES: "2621440"
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (no version tags; toolchain is set by input)
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - name: Install cargo-deny
+        run: cargo install --locked cargo-deny --version "$CARGO_DENY_VERSION"
+      - name: Version script
+        run: |
+          node --test .github/scripts/version.test.mjs
+          node .github/scripts/version.mjs --check
+      - run: cargo fmt --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - run: cargo deny check
+
+  wasm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (no version tags; toolchain is set by input)
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - name: Install wasm-pack
+        run: cargo install --locked wasm-pack --version "$WASM_PACK_VERSION"
+      # Do not set RUSTFLAGS here: it would replace the simd128 flag from .cargo/config.toml.
+      - name: Build the browser package
+        run: wasm-pack build crates/wasm --target web --release
+      - name: wasm-pack tests (Node)
+        run: wasm-pack test --node crates/wasm --release
+      # Also asserts the module's memory maximum is 32768 pages (2 GiB) and that it uses SIMD.
+      - name: JS package tests
+        run: node --test crates/wasm/tests/glue.test.mjs
+      - name: Package version matches the workspace version
+        run: node .github/scripts/version.mjs --check --pkg
+      - name: Pack the release asset
+        run: |
+          set -euo pipefail
+          version="$(node .github/scripts/version.mjs)"
+          mkdir -p dist
+          cp LICENSE crates/wasm/pkg/LICENSE
+          files="$(cd crates/wasm/pkg && ls -A | grep -v '^\.gitignore$')"
+          # shellcheck disable=SC2086
+          tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
+            -C crates/wasm/pkg -cf - $files | gzip -n -9 > "dist/image-forge-wasm-v${version}.tgz"
+          ls -l dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-wasm
+          path: dist/image-forge-wasm-v*.tgz
+          if-no-files-found: error
+          retention-days: 3
+
+  worker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (no version tags; toolchain is set by input)
+        with:
+          toolchain: stable
+          components: clippy
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - run: cargo clippy -p image-forge-worker --target wasm32-unknown-unknown -- -D warnings
+      - name: Install worker-build
+        run: cargo install --locked worker-build --version "$WORKER_BUILD_VERSION"
+      - name: Build the Worker bundle
+        run: worker-build --release crates/worker
+      - name: Bundle size (gzip)
+        run: |
+          set -euo pipefail
+          size="$(find crates/worker/build -type f -print0 | sort -z | xargs -0 cat | gzip -9 | wc -c)"
+          echo "worker bundle: ${size} bytes gzip (limit ${WORKER_MAX_GZIP_BYTES})"
+          test "$size" -le "$WORKER_MAX_GZIP_BYTES"
+      # Local smoke test only: wrangler runs with --local (workerd + a local D1 file), with no
+      # Cloudflare login, token or account. Pinned wrangler is installed outside the repo.
+      - name: Install wrangler (pinned, local use only)
+        run: |
+          set -euo pipefail
+          npm install --prefix "$RUNNER_TEMP/wrangler" --no-audit --no-fund "wrangler@${WRANGLER_VERSION}"
+          echo "$RUNNER_TEMP/wrangler/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Local smoke test
+        env:
+          WRANGLER_SEND_METRICS: "false"
+          CI: "true"
+        run: |
+          set -euo pipefail
+          state="$RUNNER_TEMP/wrangler-state"
+          wrangler --version
+          wrangler d1 migrations apply DB --local --persist-to "$state"
+          wrangler dev --local --port 8787 --test-scheduled --persist-to "$state" > "$RUNNER_TEMP/wrangler-dev.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 120); do
+            if curl -s -o /dev/null -X POST --data '[]' http://127.0.0.1:8787/api/events; then break; fi
+            kill -0 "$pid" 2>/dev/null || { cat "$RUNNER_TEMP/wrangler-dev.log"; exit 1; }
+            sleep 2
+          done
+          node scripts/smoke-worker.mjs http://127.0.0.1:8787 --persist-to "$state" \
+            || { cat "$RUNNER_TEMP/wrangler-dev.log"; exit 1; }
+      - name: Pack the release asset
+        run: |
+          set -euo pipefail
+          version="$(node .github/scripts/version.mjs)"
+          mkdir -p dist stage
+          cp -r crates/worker/build stage/build
+          cp -r migrations stage/migrations
+          tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
+            -C stage -cf - build migrations | gzip -n -9 > "dist/image-forge-worker-v${version}.tgz"
+          ls -l dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-worker
+          path: dist/image-forge-worker-v*.tgz
+          if-no-files-found: error
+          retention-days: 3
+
+  # Coverage-guided fuzzing, 60 s per target. Runs on every push to dev and on PRs, never as
+  # part of a release (the release gate is check + wasm + worker). A failure keeps the crash
+  # input as an artifact; there is no retry and no continue-on-error, so it stays visible.
+  fuzz:
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (no version tags; toolchain is set by input)
+        with:
+          toolchain: nightly
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: fuzz
+      - name: Install cargo-fuzz
+        run: cargo install --locked cargo-fuzz --version "$CARGO_FUZZ_VERSION"
+      - name: Generate seed corpora
+        run: cargo +nightly run --manifest-path fuzz/Cargo.toml --bin seed
+      - name: Fuzz probe
+        continue-on-error: false
+        run: cargo +nightly fuzz run probe -- -max_total_time=60
+      - name: Fuzz convert
+        if: ${{ !cancelled() }}
+        continue-on-error: false
+        run: cargo +nightly fuzz run convert -- -max_total_time=60
+      - name: Fuzz stats_parse_events
+        if: ${{ !cancelled() }}
+        continue-on-error: false
+        run: cargo +nightly fuzz run stats_parse_events -- -max_total_time=60
+      - name: Upload crash inputs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-crashes
+          path: fuzz/artifacts/
+          if-no-files-found: ignore
+          retention-days: 14
