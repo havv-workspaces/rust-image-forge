@@ -29,8 +29,12 @@ crons = ["17 3 * * *"]
 [observability]
 enabled = false
 
-# Static assets are served by the UI repo's deploy config. Shape, for reference:
+# Static assets are NOT served by this Worker (it has no assets fallback and answers 404
+# to every path except /api/events). In production the platform serves assets BEFORE the
+# Worker runs. The UI repo's deploy config must set, for example:
 # [assets]
 # directory = "dist"
-# binding = "ASSETS"
 # run_worker_first = ["/api/*"]
+# not_found_handling = "single-page-application"   # or as the UI repo decides
+# No `binding` is needed for serving. With this shape ordinary asset requests never
+# invoke the Worker, so they do not count against the 100,000 requests/day budget.

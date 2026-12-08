@@ -3,7 +3,7 @@
 //
 //   wrangler d1 migrations apply DB --local [--persist-to DIR]
 //   wrangler dev --local --port 8787 --test-scheduled [--persist-to DIR]
-//   node scripts/smoke-worker.mjs http://127.0.0.1:8787 [--persist-to DIR] [--config FILE] [--assets]
+//   node scripts/smoke-worker.mjs http://127.0.0.1:8787 [--persist-to DIR]
 //
 // LOCAL ONLY: the base URL must be loopback and every wrangler call uses `--local`. The
 // script empties the LOCAL daily_stats table first so it can assert exact counts.
@@ -16,11 +16,6 @@ const args = process.argv.slice(2);
 const base = (args[0] ?? "http://127.0.0.1:8787").replace(/\/+$/, "");
 const persistIdx = args.indexOf("--persist-to");
 const persistTo = persistIdx >= 0 ? args[persistIdx + 1] : undefined;
-// --assets: the dev server runs with an ASSETS binding whose directory holds an
-// index.html containing "smoke-asset" (and run_worker_first = true).
-const withAssets = args.includes("--assets");
-const configIdx = args.indexOf("--config");
-const config = configIdx >= 0 ? args[configIdx + 1] : undefined;
 
 const host = new URL(base).hostname;
 if (!["127.0.0.1", "localhost", "[::1]"].includes(host)) {
@@ -43,7 +38,6 @@ function quote(a) {
 function d1(sql) {
   const argv = ["d1", "execute", "DB", "--local", "--json", "--command", sql];
   if (persistTo) argv.push("--persist-to", persistTo);
-  if (config) argv.push("--config", config);
   // wrangler is a .cmd shim on Windows, so go through the shell with quoted arguments.
   const r = spawnSync(`wrangler ${argv.map(quote).join(" ")}`, {
     cwd: repo,
@@ -75,7 +69,7 @@ function headersOk(res) {
 
 async function call(name, init, path = "/api/events") {
   const res = await fetch(base + path, init);
-  await res.arrayBuffer();
+  res.bodyLength = (await res.arrayBuffer()).byteLength;
   const bad = headersOk(res);
   check(`${name}: security headers, no CORS`, bad === "", bad);
   return res;
@@ -99,6 +93,7 @@ async function main() {
   ]);
   let r = await call("valid batch (text/plain)", post(batch1, "text/plain"));
   check("valid batch (text/plain) -> 204", r.status === 204, `got ${r.status}`);
+  check("204 has an empty body", r.bodyLength === 0 && [null, "0"].includes(r.headers.get("content-length")), `len=${r.bodyLength} content-length=${r.headers.get("content-length")}`);
 
   r = await call("valid batch (application/json)", post(JSON.stringify([item("JPG", "webp", true)]), "application/json"));
   check("valid batch (application/json, JPG alias) -> 204", r.status === 204, `got ${r.status}`);
@@ -146,23 +141,26 @@ async function main() {
   check("GET /api/events -> 405", r.status === 405, `got ${r.status}`);
   check("GET /api/events Allow: POST", r.headers.get("allow") === "POST", `allow=${r.headers.get("allow")}`);
 
-  r = await call("OPTIONS preflight", {
-    method: "OPTIONS",
-    headers: { origin: "https://evil.example", "access-control-request-method": "POST" },
-  });
-  check("OPTIONS /api/events -> 405 (no CORS)", r.status === 405, `got ${r.status}`);
+  for (const method of ["HEAD", "OPTIONS", "PUT", "DELETE"]) {
+    const headers = method === "OPTIONS" ? { origin: "https://evil.example", "access-control-request-method": "POST" } : {};
+    r = await call(`${method} /api/events`, { method, headers });
+    check(`${method} /api/events -> 405 + Allow: POST`, r.status === 405 && r.headers.get("allow") === "POST", `got ${r.status} allow=${r.headers.get("allow")}`);
+  }
 
-  if (withAssets) {
-    // Asset responses keep their own caching; the Worker adds nosniff and no-referrer.
-    const a = await fetch(`${base}/index.html`, { headers: { "user-agent": "smoke", referer: "https://x.example/" } });
-    const text = await a.text();
-    check("GET /index.html via ASSETS -> 200", a.status === 200 && text.includes("smoke-asset"), `got ${a.status}`);
-    check("asset: nosniff", a.headers.get("x-content-type-options") === "nosniff");
-    check("asset: referrer-policy no-referrer", a.headers.get("referrer-policy") === "no-referrer");
-    check("asset: no CORS", ![...a.headers.keys()].some((k) => k.startsWith("access-control-")));
-  } else {
-    r = await call("GET / without assets", { method: "GET" }, "/");
-    check("GET / (no ASSETS binding) -> 404", r.status === 404, `got ${r.status}`);
+  // No asset fallback: every other path is an empty 404 with the API headers.
+  for (const [method, path] of [
+    ["GET", "/"],
+    ["GET", "/index.html"],
+    ["GET", "/api/foo"],
+    ["POST", "/api/foo"],
+    ["GET", "/API/events"],
+    ["POST", "/API/events"],
+    ["GET", "/api/events/"],
+    ["POST", "/api/events/"],
+  ]) {
+    const init = method === "POST" ? post(batch1, "text/plain") : { method };
+    r = await call(`${method} ${path}`, init, path);
+    check(`${method} ${path} -> 404, empty body`, r.status === 404 && r.bodyLength === 0, `got ${r.status} len=${r.bodyLength}`);
   }
 
   // D1 contents: exactly the aggregation of the accepted batches.

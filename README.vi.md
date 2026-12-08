@@ -50,6 +50,27 @@ Build bằng `wasm-pack build crates/wasm --target web --release`; kiểu TypeSc
 - Trình duyệt có thể từ chối tăng bộ nhớ ở mức thấp hơn nhiều so với 2 GiB, nhất là Safari trên iOS và thiết bị ít RAM. Khi đó sẽ có `RangeError` hoặc trap; ứng dụng báo "hết bộ nhớ" và gợi ý thu nhỏ ảnh.
 - Mã hoá AVIF chậm: khoảng 3 giây cho mỗi megapixel trong một lần đo bằng Node trên máy để bàn, nên một ảnh AVIF 16 megapixel mất khoảng 50 giây.
 
+## Worker thống kê (`image-forge-worker`)
+
+Đây là phần duy nhất chạy trên máy chủ. Nó chỉ đếm số lần chuyển đổi theo từng cặp định dạng và theo ngày.
+
+- `POST /api/events`: một mảng JSON gồm tối đa 50 phần tử `{src, dst, ok}`, tối đa 8 KiB, chấp nhận mọi Content-Type. Trả `204` với body rỗng; `400` nếu lô dữ liệu sai định dạng, `413` nếu body lớn hơn 8 KiB. Mọi bộ đếm được ghi trong một batch D1; một cron hằng ngày xoá các dòng cũ hơn 7 ngày.
+- Các method khác trên `/api/events` (kể cả `HEAD` và `OPTIONS`): `405` kèm `Allow: POST`. Không có CORS: endpoint chỉ dùng cùng origin.
+- Mọi đường dẫn khác, kể cả `/api/events/` và `/API/events` (so khớp chính xác, phân biệt hoa thường): `404`.
+- Mọi phản hồi đều có body rỗng và các header `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store` và `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`.
+
+### Triển khai
+
+Worker không phục vụ file tĩnh. Nền tảng phục vụ asset TRƯỚC khi Worker chạy, nên cấu hình wrangler của repo UI phải đặt `[assets]` với `directory = "dist"`, `run_worker_first = ["/api/*"]` và `not_found_handling = "single-page-application"` (hoặc theo quyết định của repo UI). Không cần `binding` cho assets để phục vụ file. Với cấu hình này, các request trang và asset thông thường không bao giờ gọi Worker và không tính vào hạn mức miễn phí 100.000 request mỗi ngày của Workers. `wrangler.toml` trong repo này chỉ dùng để phát triển local; id thật của cơ sở dữ liệu D1 do chủ dự án tạo và nằm trong cấu hình triển khai.
+
+### Quyền riêng tư và vận hành
+
+- Ứng dụng không bao giờ đọc hay lưu địa chỉ IP, User-Agent, Referer hay Origin. Nó chỉ đọc đường dẫn, method, `Content-Length` và body của request. `clippy.toml` và một test quét mã nguồn bảo đảm điều này.
+- Log riêng của Cloudflare ở edge, tường lửa và phần analytics nằm ngoài tầm kiểm soát của ứng dụng.
+- Observability của Workers đã tắt (`[observability] enabled = false`) và mã nguồn không ghi log gì. Nếu Worker bị crash, panic hook của SDK có thể ghi một thông báo chung, không chứa dữ liệu request, ra live tail của chủ dự án (`wrangler tail`).
+- Hạn mức miễn phí của D1 tính theo tài khoản: 100.000 dòng ghi mỗi ngày. Khoảng 2.000 request lạm dụng (mỗi request tối đa 50 dòng) là dùng hết; sau đó việc ghi thất bại mà không báo lỗi và endpoint vẫn trả `204` (bộ đếm chỉ là best-effort). Nên thêm một quy tắc rate limiting của Cloudflare cho `POST /api/events` (gói miễn phí cho phép một quy tắc). Cloudflare áp dụng quy tắc này ở edge, không phải mã nguồn này.
+- Kích thước bundle, đo ngày 2026-12-08 (`worker-build --release`, worker-build 0.9.0, wasm-opt version 130): `index_bg.wasm` nặng 236.767 byte (81.050 byte khi nén gzip -9), `index.js` nặng 23.516 byte (6.111 byte khi nén gzip -9). Giới hạn của gói Workers miễn phí là 3 MB sau khi nén gzip.
+
 ## Phát triển
 
 - Test native: `cargo test --workspace`
@@ -57,5 +78,6 @@ Build bằng `wasm-pack build crates/wasm --target web --release`; kiểu TypeSc
 - Test wasm: `wasm-pack test --node --release crates/wasm` (không có `--release` thì test 50 megapixel bị bỏ qua vì quá chậm). Các test chỉ dùng byte nên chạy được bằng Node.
 - Test gói JS, sau khi build release: `node --test crates/wasm/tests/glue.test.mjs`. Các test này cũng kiểm tra module đã build có giới hạn 2 GiB và được biên dịch với SIMD.
 - Kích thước gói, đo ngày 2026-12-08 (phiên bản 0.1.0, Rust 1.100.1, wasm-bindgen 0.2.130, wasm-opt version 130): `image_forge_wasm_bg.wasm` nặng 3.303.005 byte, còn 1.192.118 byte khi nén gzip (mức mặc định).
+- Worker, chỉ chạy local (không cần tài khoản Cloudflare): `wrangler d1 migrations apply DB --local`, sau đó `wrangler dev --local --port 8787 --test-scheduled` (bước build của nó chạy `worker-build --release crates/worker`; kết quả ở `crates/worker/build/`), rồi `node scripts/smoke-worker.mjs http://127.0.0.1:8787`. Script smoke xoá sạch bảng `daily_stats` LOCAL, kiểm tra mã trạng thái, header và số đếm chính xác trong D1, rồi chạy cron dọn dẹp. Lần chạy gần nhất: wrangler 4.171.0, ngày 2026-12-08. worker-build sẽ tự tải wasm-bindgen, esbuild và wasm-opt, trừ khi `WASM_BINDGEN_BIN`, `ESBUILD_BIN` và `WASM_OPT_BIN` trỏ tới bản đã cài.
 
 English version: [README.md](README.md)

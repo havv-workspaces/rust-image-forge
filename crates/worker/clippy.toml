@@ -1,7 +1,6 @@
 # The Worker must not log anything and must not read request metadata: no IP, user agent,
-# referrer, origin or `cf` object may be looked at, stored or forwarded. The two
-# exceptions (Content-Length for the body cap, the raw URL for assets) carry an explicit
-# `#[allow]`.
+# referrer, origin or `cf` object may be looked at, stored or forwarded. The one
+# exception (Content-Length, for the body cap) carries an explicit `#[allow]`.
 disallowed-macros = [
     { path = "std::print", reason = "no logging in the Worker" },
     { path = "std::println", reason = "no logging in the Worker" },

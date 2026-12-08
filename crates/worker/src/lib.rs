@@ -3,8 +3,12 @@
 //! - `POST /api/events`: capped body read -> `parse_events` -> `aggregate` -> one D1
 //!   `batch()` of bound `UPSERT_SQL` statements (one per counter) -> `204`. D1 failures
 //!   are swallowed (best-effort counters): the answer is still `204`.
-//! - Any other method on `/api/events`: `405` with `Allow: POST`.
-//! - Any other path: the `ASSETS` binding if configured, else `404`.
+//! - Any other method on `/api/events` (HEAD and OPTIONS included): `405` with
+//!   `Allow: POST`.
+//! - Any other path (matching is exact and case-sensitive): `404`. There is no static
+//!   asset fallback: the platform serves assets before the Worker runs, and the deploy
+//!   config (`run_worker_first = ["/api/*"]`) only sends `/api/*` here.
+//! - Every response carries the API header set (`API_HEADERS`) and an empty body.
 //! - Daily cron: `CLEANUP_SQL`.
 //!
 //! Privacy: nothing is logged and no request metadata is read. The only request header
@@ -19,16 +23,14 @@ use image_forge_stats::{
     CLEANUP_SQL, Counter, MAX_BODY_BYTES, StatsError, UPSERT_SQL, aggregate, parse_events,
 };
 use worker::wasm_bindgen::JsValue;
-use worker::{D1PreparedStatement, Env, Headers, Method, Request, Response, Result};
+use worker::{D1PreparedStatement, Env, Method, Request, Response, Result};
 
 /// The one API path.
 pub const EVENTS_PATH: &str = "/api/events";
 /// D1 binding name (wrangler config).
 pub const DB_BINDING: &str = "DB";
-/// Static assets binding name (owned by the UI repo's deploy config).
-pub const ASSETS_BINDING: &str = "ASSETS";
 
-/// Headers set on every response the Worker builds (API answers and 404).
+/// Headers set on every response the Worker builds.
 pub const API_HEADERS: [(&str, &str); 4] = [
     ("X-Content-Type-Options", "nosniff"),
     ("Referrer-Policy", "no-referrer"),
@@ -39,13 +41,6 @@ pub const API_HEADERS: [(&str, &str); 4] = [
     ),
 ];
 
-/// Headers added to asset responses passed through the Worker (caching is left to the
-/// assets service).
-pub const ASSET_HEADERS: [(&str, &str); 2] = [
-    ("X-Content-Type-Options", "nosniff"),
-    ("Referrer-Policy", "no-referrer"),
-];
-
 /// What a request is routed to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route {
@@ -53,17 +48,17 @@ pub enum Route {
     Events,
     /// Any other method on `/api/events`.
     EventsMethodNotAllowed,
-    /// Everything else (static assets or 404).
-    Other,
+    /// Every other path, whatever the method: `404`.
+    NotFound,
 }
 
-/// Routes on the exact path; query strings are ignored by the caller (it passes the
-/// URL path only).
+/// Routes on the exact, case-sensitive path (without the query string, which the caller
+/// strips). Only `/api/events` exists.
 pub fn route(method: &Method, path: &str) -> Route {
     match (path == EVENTS_PATH, method) {
         (true, Method::Post) => Route::Events,
         (true, _) => Route::EventsMethodNotAllowed,
-        (false, _) => Route::Other,
+        (false, _) => Route::NotFound,
     }
 }
 
@@ -184,41 +179,12 @@ async fn post_events(mut req: Request, env: &Env) -> Result<Response> {
     api_response(204)
 }
 
-/// The request URL as the runtime serialised it. Taken from the raw request instead of
-/// `Request::url()`, which parses into `url::Url` and links the IDNA/Unicode tables
-/// (about 200 KB of wasm) for nothing.
-#[allow(clippy::disallowed_methods)] // URL only; the raw request's headers are not read.
-fn raw_url(req: &Request) -> String {
-    req.inner().url()
-}
-
-async fn assets_or_404(req: Request, env: &Env) -> Result<Response> {
-    let Ok(assets) = env.assets(ASSETS_BINDING) else {
-        return api_response(404);
-    };
-    // Forward a fresh request carrying only the method and URL: no client headers (user
-    // agent, referrer, cookies, IP headers) and no body reach the assets service. The cost
-    // is that conditional and range requests are answered in full.
-    let Ok(bare) = Request::new(&raw_url(&req), req.method()) else {
-        return api_response(404);
-    };
-    let Ok(resp) = assets.fetch_request(bare).await else {
-        return api_response(404);
-    };
-    // Responses from a fetch carry immutable headers: copy them before adding ours.
-    let headers = Headers::new();
-    for (name, value) in resp.headers().entries() {
-        headers.append(&name, &value)?;
-    }
-    with_headers(resp.with_headers(headers), &ASSET_HEADERS)
-}
-
 async fn handle(req: Request, env: &Env) -> Result<Response> {
     let path = req.path();
     match route(&req.method(), &path) {
         Route::Events => post_events(req, env).await,
         Route::EventsMethodNotAllowed => method_not_allowed(),
-        Route::Other => assets_or_404(req, env).await,
+        Route::NotFound => api_response(404),
     }
 }
 
@@ -253,34 +219,52 @@ mod entry {
 mod tests {
     use super::*;
 
+    const ALL_METHODS: [Method; 7] = [
+        Method::Get,
+        Method::Head,
+        Method::Post,
+        Method::Put,
+        Method::Delete,
+        Method::Options,
+        Method::Patch,
+    ];
+
     #[test]
     fn routes_post_events_only() {
         assert_eq!(route(&Method::Post, "/api/events"), Route::Events);
-        for m in [
-            Method::Get,
-            Method::Head,
-            Method::Put,
-            Method::Delete,
-            Method::Options,
-            Method::Patch,
-        ] {
+        for m in ALL_METHODS.iter().filter(|m| **m != Method::Post) {
             assert_eq!(
-                route(&m, "/api/events"),
+                route(m, "/api/events"),
                 Route::EventsMethodNotAllowed,
                 "{m:?}"
             );
         }
+    }
+
+    #[test]
+    fn every_other_path_is_not_found_for_every_method() {
+        // No asset fallback: under the deploy config (`run_worker_first = ["/api/*"]`)
+        // only `/api/*` paths reach the Worker, and none of them is an asset.
         for p in [
             "/",
             "/index.html",
+            "/api",
+            "/api/",
+            "/api/foo",
             "/api/events/",
             "/api/eventsx",
+            "/api/events/x",
             "/API/events",
+            "/api/Events",
+            "/api//events",
+            "//api/events",
+            "",
         ] {
-            assert_eq!(route(&Method::Post, p), Route::Other, "{p}");
+            for m in &ALL_METHODS {
+                assert_eq!(route(m, p), Route::NotFound, "{m:?} {p:?}");
+            }
         }
     }
-
     #[test]
     fn status_mapping() {
         assert_eq!(status_for(StatsError::TooLarge), 413);
@@ -320,7 +304,17 @@ mod tests {
             .map(|(n, _)| n.to_ascii_lowercase())
             .collect();
         assert!(api.iter().all(|n| !n.starts_with("access-control-")));
-        assert!(API_HEADERS.contains(&("Cache-Control", "no-store")));
-        assert!(ASSET_HEADERS.iter().all(|(n, _)| *n != "Cache-Control"));
+        assert_eq!(
+            API_HEADERS,
+            [
+                ("X-Content-Type-Options", "nosniff"),
+                ("Referrer-Policy", "no-referrer"),
+                ("Cache-Control", "no-store"),
+                (
+                    "Content-Security-Policy",
+                    "default-src 'none'; frame-ancestors 'none'"
+                ),
+            ]
+        );
     }
 }

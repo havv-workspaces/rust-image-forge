@@ -364,6 +364,8 @@ fn no_logging_macros_in_worker_or_stats() {
         concat!("console", "_error"),
         concat!("console", "_warn"),
         concat!("console", "_debug"),
+        // Direct web-sys / js-sys console calls (`web_sys::console::log_1`, ...).
+        concat!("console", "::"),
         concat!("print", "ln!"),
         concat!("eprint", "ln!"),
         concat!("print", "!("),
