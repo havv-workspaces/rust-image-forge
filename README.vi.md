@@ -1,8 +1,71 @@
 # image-forge
 
-Công cụ chuyển đổi ảnh miễn phí chạy ngay trong trình duyệt: lõi Rust biên dịch sang WebAssembly, kèm một Cloudflare Worker nhỏ để đếm số liệu ẩn danh theo ngày.
+[![CI](https://github.com/havv-workspaces/image-forge/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/havv-workspaces/image-forge/actions/workflows/ci.yml)
 
-Đang trong quá trình phát triển.
+Công cụ chuyển đổi ảnh miễn phí chạy ngay trong trình duyệt: lõi Rust biên dịch sang WebAssembly, kèm một Cloudflare Worker nhỏ để đếm số liệu ẩn danh theo ngày. Giấy phép MIT.
+
+**Ảnh không bao giờ rời khỏi thiết bị của bạn. Chúng tôi không lưu và không ghi log địa chỉ IP.**
+
+Mọi bước giải mã, quản lý màu, đổi kích thước và mã hoá đều chạy trong trình duyệt của bạn (WebAssembly). Phần mã chạy trên máy chủ duy nhất là Worker đếm số liệu mô tả bên dưới; nó chỉ nhận tên định dạng và cờ thành công/thất bại, không bao giờ nhận ảnh, tên tệp hay kích thước.
+
+## Định dạng được hỗ trợ
+
+Khả năng đọc và ghi của lõi Rust (`crates/core`), được kiểm tra bằng bài test chuyển đổi qua mọi cặp (11 nguồn đọc được x 11 đích ghi được = 121 cặp).
+
+| Định dạng | Đọc | Ghi | Ghi chú |
+|---|---|---|---|
+| JPEG | có | có | |
+| PNG | có | có | |
+| WebP | có | có | Lõi ghi WebP không mất dữ liệu; ứng dụng web có thể dùng bộ mã hoá của trình duyệt cho WebP có nén mất dữ liệu (`prepare`) |
+| AVIF | không | có | Đầu vào do trình duyệt giải mã rồi đưa điểm ảnh sang (`convertRgba`); đầu ra tối đa 16 megapixel |
+| GIF | có | có | Chỉ khung hình đầu tiên của ảnh động |
+| BMP | có | có | |
+| ICO | có | có | Đầu ra tối đa 256x256 |
+| TIFF | có | có | |
+| TGA | có | có | Không nhận diện được tệp thiếu phần chân v2 |
+| QOI | có | có | |
+| PNM | có | có | |
+| SVG | có | không | Chỉ làm đầu vào; xem giới hạn SVG bên dưới |
+
+## Giới hạn
+
+- Kích thước tệp: 50 MB. Kích thước ảnh: 50 megapixel. Cả hai được kiểm tra từ phần đầu tệp trước khi cấp phát bất kỳ bộ đệm điểm ảnh nào.
+- Đầu ra AVIF: tối đa 16 megapixel (mã hoá chậm).
+- Nguồn SVG: tối đa 2 MiB. Tài liệu mà trình vẽ không xử lý được với chi phí hợp lý sẽ bị từ chối kèm thông báo lỗi rõ ràng: thực thể DTD, lồng quá sâu, tham chiếu vòng, mở rộng `<use>`/marker quá lớn, bảng CSS ngoài tập con được hỗ trợ, `id` trùng nhau và `id`/`href` có namespace. Văn bản không được vẽ và ảnh ngoài hay ảnh nhúng không bao giờ được tải. Chi tiết ở "Giới hạn đã biết (core)" và "Giới hạn với SVG".
+- Bộ nhớ wasm: bộ nhớ tuyến tính của module tối đa 2 GiB.
+- Thiết bị di động: trình duyệt có thể từ chối tăng bộ nhớ wasm ở mức thấp hơn nhiều so với 2 GiB, nhất là Safari trên iOS và thiết bị ít RAM. Khi đó ứng dụng báo "hết bộ nhớ" và gợi ý thu nhỏ ảnh. Ảnh rất lớn và đầu ra AVIF nên làm trên máy tính để bàn.
+- Metadata (EXIF, XMP, GPS, ICC) luôn bị loại bỏ; hướng xoay EXIF được áp vào điểm ảnh trước đó.
+
+## Kiến trúc
+
+```
+  repo web (giao diện, không nằm trong repo này)
+     |  tải các tệp của bản phát hành rồi đưa vào vendor/
+     v
+  +-------------------+        +----------------------------+
+  | crates/wasm       |        | crates/worker              |
+  | lớp kết nối       |        | Cloudflare Worker + D1     |
+  | wasm-bindgen      |        | POST /api/events           |
+  +---------+---------+        +-------------+--------------+
+            |                                |
+            v                                v
+  +-------------------+        +----------------------------+
+  | crates/core       |        | crates/stats               |
+  | probe, giải mã,   |        | phân tích chặt và gộp      |
+  | màu, đổi kích     |        | số liệu sự kiện            |
+  | thước, mã hoá     |        | (thuần, test native được)  |
+  +-------------------+        +----------------------------+
+```
+
+- `crates/core`: quy trình chuyển đổi, không I/O, không `unsafe`.
+- `crates/wasm`: lớp mỏng `wasm-bindgen` bọc `core`; build bằng `wasm-pack` thành gói mà trình duyệt tải.
+- `crates/stats`: kiểm tra và gộp các sự kiện đếm ẩn danh.
+- `crates/worker`: lớp mỏng `workers-rs` bọc `stats` và D1.
+- Ứng dụng web nằm ở repo riêng và dùng các tệp của bản phát hành của repo này.
+
+## Phát hành
+
+Bản phát hành GitHub `vX.Y.Z` được `.github/workflows/release.yml` tạo từ nhánh `main` khi phiên bản trong `[workspace.package]` chưa có tag. Các tệp đính kèm: `image-forge-wasm-vX.Y.Z.tgz` (gói `wasm-pack`), `image-forge-worker-vX.Y.Z.tgz` (`build/` và `migrations/`) và `SHA256SUMS`. Các tệp nén được tạo theo cách tái lập được (tên sắp xếp, thời gian và chủ sở hữu cố định).
 
 ## Giới hạn đã biết (core)
 
@@ -79,5 +142,55 @@ Worker không phục vụ file tĩnh. Nền tảng phục vụ asset TRƯỚC kh
 - Test gói JS, sau khi build release: `node --test crates/wasm/tests/glue.test.mjs`. Các test này cũng kiểm tra module đã build có giới hạn 2 GiB và được biên dịch với SIMD.
 - Kích thước gói, đo ngày 2026-12-08 (phiên bản 0.1.0, Rust 1.100.1, wasm-bindgen 0.2.130, wasm-opt version 130): `image_forge_wasm_bg.wasm` nặng 3.303.005 byte, còn 1.192.118 byte khi nén gzip (mức mặc định).
 - Worker, chỉ chạy local (không cần tài khoản Cloudflare): `wrangler d1 migrations apply DB --local`, sau đó `wrangler dev --local --port 8787 --test-scheduled` (bước build của nó chạy `worker-build --release crates/worker`; kết quả ở `crates/worker/build/`), rồi `node scripts/smoke-worker.mjs http://127.0.0.1:8787`. Script smoke xoá sạch bảng `daily_stats` LOCAL, kiểm tra mã trạng thái, header và số đếm chính xác trong D1, rồi chạy cron dọn dẹp. Lần chạy gần nhất: wrangler 4.171.0, ngày 2026-12-08. worker-build sẽ tự tải wasm-bindgen, esbuild và wasm-opt, trừ khi `WASM_BINDGEN_BIN`, `ESBUILD_BIN` và `WASM_OPT_BIN` trỏ tới bản đã cài.
+
+### Build và test trên Windows (không cần Docker)
+
+Mọi thứ chạy native (PowerShell hoặc Git Bash). Cần có: Rust stable với target `wasm32-unknown-unknown` (`rust-toolchain.toml` tự chọn), `cargo install --locked wasm-pack worker-build cargo-deny`, Node.js 22 trở lên, và `wrangler` (npm) để chạy Worker local. Nên đặt thư mục build trên ổ nhanh, ví dụ `CARGO_TARGET_DIR=C:/cargo-target/image-forge`.
+
+```
+cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo deny check
+wasm-pack build crates/wasm --target web --release
+wasm-pack test --node --release crates/wasm
+node --test crates/wasm/tests/glue.test.mjs
+cargo clippy -p image-forge-worker --target wasm32-unknown-unknown -- -D warnings
+worker-build --release crates/worker
+node scripts/smoke-worker.mjs http://127.0.0.1:8787   # khi `wrangler dev --local` đang chạy, xem ở trên
+```
+
+Test trong trình duyệt (Chrome hoặc Edge qua WebDriver) CHƯA được thiết lập: các test wasm chỉ chạy bằng Node. Có thêm hay không là quyết định còn mở của chủ dự án, nên không có nội dung nào trong repo này khẳng định đã có độ phủ test trên trình duyệt.
+
+### CI
+
+`.github/workflows/ci.yml` chạy mỗi lần push lên `dev` và với pull request: `check` (định dạng, clippy, test, `cargo deny`), `wasm` (build gói, `wasm-pack test --node`, test gói JS kiểm tra giới hạn bộ nhớ 2 GiB và SIMD, kiểm tra phiên bản), `worker` (clippy cho wasm32, `worker-build`, giới hạn kích thước bundle 2,5 MiB sau gzip, và smoke test wrangler local, không dùng secret, không đăng nhập) và `fuzz` (`cargo-fuzz` nightly, mỗi mục tiêu `probe`, `convert`, `stats_parse_events` chạy 60 giây; đầu vào gây crash được tải lên dưới dạng artifact). Việc phát hành không bị chặn bởi `fuzz`. Các workflow dùng token chỉ đọc, mọi action được ghim bằng commit SHA, và Dependabot (hằng tuần, gộp cập nhật minor và patch) giữ cho các ghim, các dependency Cargo và `fuzz/` luôn mới.
+
+## Benchmark
+
+Trích từ [docs/benchmarks.md](docs/benchmarks.md), nơi có phương pháp đo và các bảng đầy đủ. Đây là số liệu native (x86-64 Windows, bản release) đo trên một máy: AMD Ryzen 5 5600X (6 nhân, 12 luồng), khoảng 32 GiB RAM, Windows 11 Pro 10.0.26300, rustc 1.100.1, commit e3e41ae (cây làm việc có thêm phần benchmark và fuzz), ngày 2026-12-08. Mã chuyển đổi chạy đơn luồng. Chỉ nên coi là bậc độ lớn, không phải cam kết; trình duyệt chạy cùng mã đó dưới dạng WebAssembly, chậm hơn theo một hệ số gần như không đổi nhưng hệ số này chưa được đo cho hầu hết các định dạng.
+
+| Benchmark | Đầu vào | Đầu ra | Thời gian (ước lượng tốt nhất) |
+|---|---|---|---|
+| `jpeg_12mp_to_webp` | JPEG 4000x3000 (12 MP) | WebP (không mất dữ liệu) | 146,7 ms |
+| `jpeg_12mp_to_jpeg_q80` | JPEG 4000x3000 | JPEG, chất lượng 80 | 394,3 ms |
+| `jpeg_12mp_to_png` | JPEG 4000x3000 | PNG | 158,2 ms |
+| `png_12mp_resize_to_1600_wide` | PNG 4000x3000 | PNG 1600x1200 | 340,3 ms |
+| `probe_12mp_jpeg_header_only` | JPEG 4000x3000 | không có (chỉ `probe`) | 565 us |
+| `png_4mp_to_avif` | PNG 2000x2000 (4 MP) | AVIF, speed 6, chất lượng 80 | 7,40 s |
+
+Bộ nhớ heap đỉnh của một lần gọi `convert` native: 99,2 MiB cho JPEG 12 MP sang PNG và 396,5 MiB cho JPEG 48 MP sang PNG.
+
+## Bảo mật
+
+Xem [SECURITY.md](SECURITY.md) để biết các phiên bản được hỗ trợ và cách báo lỗ hổng riêng tư qua tính năng báo cáo lỗ hổng riêng tư của GitHub.
+
+## Đóng góp
+
+Xem [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Giấy phép
+
+MIT, xem [LICENSE](LICENSE). Copyright (c) 2026 Vu Van Ha.
 
 English version: [README.md](README.md)

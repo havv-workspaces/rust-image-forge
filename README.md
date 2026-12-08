@@ -1,8 +1,71 @@
 # image-forge
 
-A free, in-browser image converter: a Rust core compiled to WebAssembly, plus a small Cloudflare Worker for anonymous daily counters.
+[![CI](https://github.com/havv-workspaces/image-forge/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/havv-workspaces/image-forge/actions/workflows/ci.yml)
 
-Work in progress.
+A free, in-browser image converter: a Rust core compiled to WebAssembly, plus a small Cloudflare Worker for anonymous daily counters. Licensed under the MIT licence.
+
+**Images never leave your device. We never store or log IP addresses.**
+
+All decoding, colour management, resizing and encoding run in your browser (WebAssembly). The only server-side code is the counter Worker described below; it receives format names and success flags, never images, file names or sizes.
+
+## Supported formats
+
+Read and write support of the Rust core (`crates/core`), checked by a round-trip test over every pair (11 readable sources x 11 writable targets = 121 pairs).
+
+| Format | Read | Write | Notes |
+|---|---|---|---|
+| JPEG | yes | yes | |
+| PNG | yes | yes | |
+| WebP | yes | yes | Core writes lossless WebP; the web app can use the browser encoder for lossy WebP (`prepare`) |
+| AVIF | no | yes | Input is decoded by the browser and passed on as pixels (`convertRgba`); output limited to 16 megapixels |
+| GIF | yes | yes | Only the first frame of animations |
+| BMP | yes | yes | |
+| ICO | yes | yes | Output is capped at 256x256 |
+| TIFF | yes | yes | |
+| TGA | yes | yes | Files without the v2 footer cannot be detected |
+| QOI | yes | yes | |
+| PNM | yes | yes | |
+| SVG | yes | no | Input only; see the SVG limits below |
+
+## Limits
+
+- File size: 50 MB. Image size: 50 megapixels. Both are checked from the header before any pixel buffer is allocated.
+- AVIF output: at most 16 megapixels (encoding is slow).
+- SVG source: at most 2 MiB. Documents the renderer cannot handle cheaply are refused with a clear error: DTD entities, very deep nesting, reference cycles, heavy `<use>`/marker expansion, style sheets outside the supported CSS subset, duplicate ids and namespaced `id`/`href`. Text is not rendered and external or embedded images are never loaded. Details in "Known limitations (core)" and "SVG limits".
+- wasm memory: the module's linear memory is capped at 2 GiB.
+- Mobile: browsers may refuse to grow wasm memory far below 2 GiB, especially iOS Safari and low-memory devices. The app then reports "out of memory" and suggests resizing the image. Very large images and AVIF output are best done on a desktop.
+- Metadata (EXIF, XMP, GPS, ICC) is always removed; EXIF orientation is applied to the pixels first.
+
+## Architecture
+
+```
+  web repo (UI, not in this repo)
+     |  downloads the release assets, vendors them
+     v
+  +-------------------+        +----------------------------+
+  | crates/wasm       |        | crates/worker              |
+  | wasm-bindgen glue |        | Cloudflare Worker + D1     |
+  | (browser package) |        | POST /api/events           |
+  +---------+---------+        +-------------+--------------+
+            |                                |
+            v                                v
+  +-------------------+        +----------------------------+
+  | crates/core       |        | crates/stats               |
+  | probe, decode,    |        | strict parsing and         |
+  | colour, resize,   |        | aggregation of events      |
+  | encode (pure)     |        | (pure, testable natively)  |
+  +-------------------+        +----------------------------+
+```
+
+- `crates/core`: the conversion pipeline, no I/O, no `unsafe`.
+- `crates/wasm`: thin `wasm-bindgen` layer over `core`; built with `wasm-pack` into the package the browser loads.
+- `crates/stats`: validation and aggregation of anonymous counter events.
+- `crates/worker`: thin `workers-rs` glue over `stats` and D1.
+- The web app lives in a separate repository and consumes the release assets of this one.
+
+## Releases
+
+A GitHub Release `vX.Y.Z` is published from `main` by `.github/workflows/release.yml` when the `[workspace.package]` version has no tag yet. Assets: `image-forge-wasm-vX.Y.Z.tgz` (the `wasm-pack` package), `image-forge-worker-vX.Y.Z.tgz` (`build/` and `migrations/`) and `SHA256SUMS`. The archives are built reproducibly (sorted names, fixed times and owners).
 
 ## Known limitations (core)
 
@@ -79,5 +142,55 @@ The Worker does not serve static files. The platform serves assets BEFORE the Wo
 - JS package tests, after the release build: `node --test crates/wasm/tests/glue.test.mjs`. They also check that the built module has the 2 GiB maximum and was compiled with SIMD.
 - Package size, measured on 2026-12-08 (version 0.1.0, Rust 1.100.1, wasm-bindgen 0.2.130, wasm-opt version 130): `image_forge_wasm_bg.wasm` is 3,303,005 bytes, 1,192,118 bytes with gzip (default level).
 - Worker, local only (no Cloudflare account needed): `wrangler d1 migrations apply DB --local`, then `wrangler dev --local --port 8787 --test-scheduled` (its build step runs `worker-build --release crates/worker`; output in `crates/worker/build/`), then `node scripts/smoke-worker.mjs http://127.0.0.1:8787`. The smoke script empties the LOCAL `daily_stats` table, checks statuses, headers and exact D1 counts, then runs the cleanup cron. Last run: wrangler 4.171.0, 2026-12-08. worker-build downloads wasm-bindgen, esbuild and wasm-opt unless `WASM_BINDGEN_BIN`, `ESBUILD_BIN` and `WASM_OPT_BIN` point to installed copies.
+
+### Build and test on Windows (no Docker)
+
+Everything runs natively (PowerShell or Git Bash). Prerequisites: Rust stable with the `wasm32-unknown-unknown` target (`rust-toolchain.toml` selects it), `cargo install --locked wasm-pack worker-build cargo-deny`, Node.js 22 or newer, and `wrangler` (npm) for the local Worker run. Use a fast disk for the build output, for example `CARGO_TARGET_DIR=C:/cargo-target/image-forge`.
+
+```
+cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo deny check
+wasm-pack build crates/wasm --target web --release
+wasm-pack test --node --release crates/wasm
+node --test crates/wasm/tests/glue.test.mjs
+cargo clippy -p image-forge-worker --target wasm32-unknown-unknown -- -D warnings
+worker-build --release crates/worker
+node scripts/smoke-worker.mjs http://127.0.0.1:8787   # while `wrangler dev --local` runs, see above
+```
+
+Browser tests (Chrome or Edge through a WebDriver) are NOT set up: the wasm tests run under Node only. Whether to add them is an open owner decision, so nothing in this repository claims browser coverage.
+
+### CI
+
+`.github/workflows/ci.yml` runs on every push to `dev` and on pull requests: `check` (format, clippy, tests, `cargo deny`), `wasm` (package build, `wasm-pack test --node`, the JS package tests with the 2 GiB memory maximum and SIMD checks, version check), `worker` (clippy for wasm32, `worker-build`, a bundle-size limit of 2.5 MiB gzip, and the local wrangler smoke test, with no secrets and no login) and `fuzz` (nightly `cargo-fuzz`, 60 seconds each for `probe`, `convert` and `stats_parse_events`; crash inputs are uploaded as an artifact). Releases are not gated on `fuzz`. Workflows use a read-only token, every action is pinned by commit SHA, and Dependabot (weekly, grouped minor and patch updates) keeps the pins, the Cargo dependencies and `fuzz/` current.
+
+## Benchmarks
+
+Quoted from [docs/benchmarks.md](docs/benchmarks.md), which holds the method and the complete tables. These are native (x86-64 Windows, release build) figures from one machine: AMD Ryzen 5 5600X (6 cores, 12 threads), about 32 GiB RAM, Windows 11 Pro 10.0.26300, rustc 1.100.1, commit e3e41ae (working tree with the benchmark and fuzz additions), 2026-12-08. The conversion code is single-threaded. Treat them as orders of magnitude, not guarantees; the browser runs the same code as WebAssembly, which is slower by a roughly constant factor that was not measured for most formats.
+
+| Benchmark | Input | Output | Time (best estimate) |
+|---|---|---|---|
+| `jpeg_12mp_to_webp` | JPEG 4000x3000 (12 MP) | WebP (lossless) | 146.7 ms |
+| `jpeg_12mp_to_jpeg_q80` | JPEG 4000x3000 | JPEG, quality 80 | 394.3 ms |
+| `jpeg_12mp_to_png` | JPEG 4000x3000 | PNG | 158.2 ms |
+| `png_12mp_resize_to_1600_wide` | PNG 4000x3000 | PNG 1600x1200 | 340.3 ms |
+| `probe_12mp_jpeg_header_only` | JPEG 4000x3000 | none (`probe` only) | 565 us |
+| `png_4mp_to_avif` | PNG 2000x2000 (4 MP) | AVIF, speed 6, quality 80 | 7.40 s |
+
+Peak heap of one native `convert` call: 99.2 MiB for a 12 MP JPEG to PNG and 396.5 MiB for a 48 MP JPEG to PNG.
+
+## Security
+
+See [SECURITY.md](SECURITY.md) for supported versions and how to report a vulnerability privately through GitHub private vulnerability reporting.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Licence
+
+MIT, see [LICENSE](LICENSE). Copyright (c) 2026 Vu Van Ha.
 
 Vietnamese version: [README.vi.md](README.vi.md)
