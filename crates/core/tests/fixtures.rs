@@ -839,6 +839,18 @@ pub fn round6_reproducers() -> Vec<(&'static str, String, &'static str)> {
             ),
             "svg too complex",
         ),
+        // usvg >= 0.49 (SVG 2): an unprefixed `href` wins over `xlink:href`. The bound must hold for
+        // whichever of the two a tref follows, so the big target hides behind the unprefixed one here.
+        (
+            "v35 tref with both href and xlink:href (unprefixed one is the big text)",
+            format!(
+                "{h}<defs><text id=\"t\">{}</text><text id=\"s\">a</text><text id=\"u\">{}</text></defs>{}</svg>",
+                a(20_000),
+                "<tref xlink:href=\"#s\" href=\"#t\"/>".repeat(50),
+                uses("u", 1)
+            ),
+            "svg too complex",
+        ),
         (
             "v06 text x 999 use (scaled to 100 KB)",
             format!(
@@ -899,6 +911,26 @@ pub fn round6_reproducers() -> Vec<(&'static str, String, &'static str)> {
                 "{h}<defs><g id=\"a\" style=\"fill:{}\"/></defs>{}</svg>",
                 a(400_000),
                 uses("a", 600)
+            ),
+            "svg too complex",
+        ),
+        // roxmltree >= 0.21 matches attribute names in any namespace, and usvg reads the first `style` it
+        // finds (and the SVG-namespaced `d`), so the cost model has to count those, not just plain ones.
+        (
+            "v36 namespaced style value x 600 use (scaled to 400 KB)",
+            format!(
+                "{h}<defs><g id=\"a\" xmlns:n=\"urn:x\" n:style=\"fill:{}\" style=\"fill:red\"/></defs>{}</svg>",
+                a(400_000),
+                uses("a", 600)
+            ),
+            "svg too complex",
+        ),
+        (
+            "v37 svg-namespaced path data x 300 use (scaled to 200 KB)",
+            format!(
+                "{h}<defs><path id=\"p\" xmlns:s=\"http://www.w3.org/2000/svg\" s:d=\"M0 0{}\"/></defs>{}</svg>",
+                " 1 1".repeat(50_000),
+                uses("p", 300)
             ),
             "svg too complex",
         ),

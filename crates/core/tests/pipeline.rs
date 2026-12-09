@@ -628,24 +628,14 @@ fn svg_honest_tall_document_is_too_many_pixels() {
     assert!(start.elapsed() < Duration::from_secs(1));
 }
 
-/// usvg also reads `xml:width`/`xml:height`, which probe ignores (probe sees the 1x1
-/// viewBox). The canvas check runs on the usvg tree size, so a tall document trips it.
-/// A square one rasterises at `svg_width` (1024x1024), never at its intrinsic size.
+/// usvg reads `xml:width`/`xml:height` (XML namespace); since roxmltree 0.21 and the namespace-faithful
+/// lookup the probe sees the same size, so the document is judged by its real size at the first gate:
+/// a tall one trips the canvas check, a huge square one is refused at the probe.
+/// The canvas gate that runs after the probe: `svg_width` times the aspect ratio against `max_pixels`,
+/// checked before the pixmap is allocated (a plain 1x1 viewBox passes the probe).
 #[test]
-fn svg_namespaced_size_attrs_trip_canvas_check() {
-    let tall = svg_doc(
-        "xml:width=\"1\" xml:height=\"100000\" viewBox=\"0 0 1 1\"",
-        "",
-    );
-    assert_eq!(dims(&tall), (Format::Svg, 1, 1));
-    let r = prepare(&tall, &Options::default(), &lim());
-    assert!(matches!(r, Err(ForgeError::TooManyPixels { .. })), "{r:?}");
-    let square = svg_doc(
-        "xml:width=\"100000\" xml:height=\"100000\" viewBox=\"0 0 1 1\"",
-        "",
-    );
-    let img = prepare(&square, &Options::default(), &lim()).unwrap();
-    assert_eq!(img.dimensions(), (1024, 1024));
+fn svg_canvas_gate_runs_after_the_probe() {
+    let square = svg_doc("viewBox=\"0 0 1 1\"", "");
     let huge = Options {
         svg_width: Some(16384),
         ..Options::default()
@@ -660,6 +650,33 @@ fn svg_namespaced_size_attrs_trip_canvas_check() {
             pixels: 268_435_456
         })
     ));
+}
+
+#[test]
+fn svg_namespaced_size_attrs_follow_usvg() {
+    let tall = svg_doc(
+        "xml:width=\"1\" xml:height=\"100000\" viewBox=\"0 0 1 1\"",
+        "",
+    );
+    assert_eq!(dims(&tall), (Format::Svg, 1, 100_000));
+    let r = prepare(&tall, &Options::default(), &lim());
+    assert!(matches!(r, Err(ForgeError::TooManyPixels { .. })), "{r:?}");
+    let square = svg_doc(
+        "xml:width=\"100000\" xml:height=\"100000\" viewBox=\"0 0 1 1\"",
+        "",
+    );
+    let r = probe(&square, &lim());
+    assert!(matches!(r, Err(ForgeError::TooManyPixels { .. })), "{r:?}");
+    let r = prepare(&square, &Options::default(), &lim());
+    assert!(matches!(r, Err(ForgeError::TooManyPixels { .. })), "{r:?}");
+    // an unknown namespace is ignored by usvg, so it must not count: the 1x1 viewBox decides
+    let foreign = svg_doc(
+        "xmlns:n=\"urn:x\" n:width=\"100000\" n:height=\"100000\" viewBox=\"0 0 1 1\"",
+        "",
+    );
+    assert_eq!(dims(&foreign), (Format::Svg, 1, 1));
+    let img = prepare(&foreign, &Options::default(), &lim()).unwrap();
+    assert_eq!(img.dimensions(), (1024, 1024));
 }
 
 #[test]

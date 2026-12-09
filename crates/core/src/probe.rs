@@ -285,7 +285,7 @@ const SVG_DPI: f32 = 96.0;
 /// the document sets its own `font-size`).
 const SVG_FONT_SIZE: f32 = 16.0;
 
-/// Parse an SVG length like usvg 0.45.1 `resolve_svg_size` / `units::convert_length`, in
+/// Parse an SVG length like usvg 0.49.0 `resolve_svg_size` / `units::convert_length`, in
 /// the same `f32` operation order: unparsable means "missing" (usvg's default 100%);
 /// zero/negative or non-finite values are an error. em/ex are approximated as 16/8 px
 /// (the CSS `font-size` is NOT consulted, so a document that sets a huge font-size can
@@ -312,8 +312,8 @@ fn svg_dim(s: Option<&str>) -> Result<SvgDim, ForgeError> {
     }))
 }
 
-/// The viewBox as usvg 0.45.1 `parse_viewbox` builds it: svgtypes parses it in `f64` and
-/// rejects `w <= 0` / `h <= 0`, then tiny-skia-path 0.11.4 `NonZeroRect::from_xywh` casts
+/// The viewBox as usvg 0.49.0 `parse_viewbox` builds it: svgtypes parses it in `f64` and
+/// rejects `w <= 0` / `h <= 0`, then tiny-skia-path `NonZeroRect::from_xywh` (checked by the usvg parity tests) casts
 /// every number to `f32`, computes `right = w + x` and `bottom = h + y` in `f32` and keeps
 /// the box only if all four edges are finite, `left < right`, `top < bottom` and both
 /// spans (computed in `f64`) lie strictly inside the `f32` range. Width and height are
@@ -423,13 +423,21 @@ fn svg_dims(bytes: &[u8]) -> Result<(u32, u32), ForgeError> {
         roxmltree::ParsingOptions {
             allow_dtd: false,
             nodes_limit: 16,
+            // No resolver: an external entity is never fetched (it would error if referenced).
+            entity_resolver: None,
         },
     )
     .map_err(|_| corrupt("svg parse failed"))?;
     let el = doc.root_element();
-    let vb = svg_view_box(el.attribute("viewBox"));
-    let w = svg_resolve(svg_dim(el.attribute("width"))?, vb.map(|v| v.0))?;
-    let h = svg_resolve(svg_dim(el.attribute("height"))?, vb.map(|v| v.1))?;
+    let vb = svg_view_box(crate::svg::usvg_attr(el, "viewBox"));
+    let w = svg_resolve(
+        svg_dim(crate::svg::usvg_attr(el, "width"))?,
+        vb.map(|v| v.0),
+    )?;
+    let h = svg_resolve(
+        svg_dim(crate::svg::usvg_attr(el, "height"))?,
+        vb.map(|v| v.1),
+    )?;
     Ok((svg_to_u32(w)?, svg_to_u32(h)?))
 }
 

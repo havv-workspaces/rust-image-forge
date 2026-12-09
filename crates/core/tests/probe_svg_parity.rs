@@ -153,3 +153,26 @@ fn probe_never_undersizes_versus_usvg() {
         stricter.len()
     );
 }
+
+/// Duplicate and mixed-namespace size attributes: whichever one usvg ends up using, the probe must not
+/// report less (the namespaces usvg reads are none, SVG, XLink and XML; others are ignored).
+#[test]
+fn namespaced_and_duplicate_size_attributes_are_not_undersized() {
+    let ns = "xmlns:s=\"http://www.w3.org/2000/svg\" xmlns:l=\"http://www.w3.org/1999/xlink\" xmlns:n=\"urn:x\"";
+    let limits = open_limits();
+    for attrs in [
+        "s:width=\"7\" width=\"60000\" height=\"9\"",
+        "width=\"60000\" s:width=\"7\" height=\"9\"",
+        "s:width=\"60000\" width=\"7\" s:height=\"60000\" height=\"7\"",
+        "xml:width=\"60000\" width=\"7\" xml:height=\"60000\" height=\"7\"",
+        "l:width=\"60000\" width=\"7\" l:height=\"60000\" height=\"7\"",
+        "n:width=\"60000\" width=\"7\" n:height=\"60000\" height=\"7\"",
+        "width=\"7\" height=\"7\" viewBox=\"0 0 60000 60000\" s:viewBox=\"0 0 1 1\"",
+        "s:viewBox=\"0 0 60000 60000\" viewBox=\"0 0 1 1\"",
+    ] {
+        let with_ns = format!("{ns} {attrs}");
+        if let Err(e) = check(&with_ns, &limits) {
+            panic!("{e}");
+        }
+    }
+}
