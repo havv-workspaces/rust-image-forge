@@ -71,7 +71,7 @@ jobs:
           node --test scripts/link-shared.test.mjs
           node scripts/link-shared.mjs --name rust-shared --target ../../shared --strict
       - name: Workflow guards
-        run: node --test .github/scripts/release-workflow.test.mjs
+        run: node --test .github/scripts/release-workflow.test.mjs .github/scripts/fuzz-workflow.test.mjs
       - name: Version script
         run: |
           node --test .github/scripts/version.test.mjs
