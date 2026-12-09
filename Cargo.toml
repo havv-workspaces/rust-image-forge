@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/wasm", "crates/stats", "crates/worker"]
+members = ["crates/core", "crates/wasm", "crates/stats", "crates/worker", "crates/provenance"]
 # cargo-fuzz crate: own workspace, needs nightly + libFuzzer (built in CI only). `vendor` holds the pinned
 # private shared crates (a workspace of their own): they must not be taken for members of this one.
 exclude = ["fuzz", "vendor"]

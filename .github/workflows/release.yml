@@ -93,11 +93,12 @@ jobs:
         run: |
           set -euo pipefail
           ls -l
-          test "$(ls | wc -l)" -eq 4
+          test "$(ls | wc -l)" -eq 6
           # Integrity across the job boundary: hashes computed right after packing.
           sha256sum --check "image-forge-wasm-v${VERSION}.tgz.sha256"
           sha256sum --check "image-forge-worker-v${VERSION}.tgz.sha256"
-          sha256sum "image-forge-wasm-v${VERSION}.tgz" "image-forge-worker-v${VERSION}.tgz" > SHA256SUMS
+          sha256sum --check "image-forge-provenance-v${VERSION}.tgz.sha256"
+          sha256sum "image-forge-wasm-v${VERSION}.tgz" "image-forge-worker-v${VERSION}.tgz" "image-forge-provenance-v${VERSION}.tgz" > SHA256SUMS
           cat SHA256SUMS
           sha256sum --check SHA256SUMS
       # A signed statement that exactly these tarballs were built by this workflow from this commit; the web
@@ -108,6 +109,7 @@ jobs:
           subject-path: |
             dist/image-forge-wasm-v${{ needs.decide.outputs.version }}.tgz
             dist/image-forge-worker-v${{ needs.decide.outputs.version }}.tgz
+            dist/image-forge-provenance-v${{ needs.decide.outputs.version }}.tgz
       - name: Publish release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -128,5 +130,6 @@ jobs:
           gh release create "v${VERSION}" \
             "image-forge-wasm-v${VERSION}.tgz" \
             "image-forge-worker-v${VERSION}.tgz" \
+            "image-forge-provenance-v${VERSION}.tgz" \
             SHA256SUMS \
             --target "$GITHUB_SHA" --title "v${VERSION}" --generate-notes --latest
