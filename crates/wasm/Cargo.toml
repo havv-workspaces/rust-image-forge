@@ -22,6 +22,8 @@ flate2 = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif"] }
 wasm-bindgen-test = "0.3"
 
-# wasm-pack fetches and runs binaryen's wasm-opt itself (default is -O).
+# -O3 is applied by the wasm-opt found on PATH: CI builds with `wasm-pack --mode no-install` and supplies a
+# pinned, hash-checked binaryen (see BINARYEN_VERSION in .github/workflows/ci.yml); a local `wasm-pack build`
+# without that flag downloads its own wasm-opt.
 [package.metadata.wasm-pack.profile.release]
 wasm-opt = ["-O3"]

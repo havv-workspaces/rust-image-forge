@@ -33,6 +33,11 @@ env:
   CARGO_INCREMENTAL: "0"
   # Every `cargo install` below uses --locked with an exact version.
   WASM_PACK_VERSION: "0.15.1"
+  # wasm-opt comes from this binaryen release (the one wasm-pack used so far), never from wasm-pack's own
+  # unchecked download; the archive is verified against this hash. Verified against the published .sha256 file and
+  # the GitHub release API digest; bump both lines together.
+  BINARYEN_VERSION: "version_130"
+  BINARYEN_SHA256: "0a18362361ad05465118cd8eeb72edaeec89de6894bc283576ef4e07aa3babcc"
   WORKER_BUILD_VERSION: "0.9.0"
   CARGO_DENY_VERSION: "0.22.3"
   CARGO_FUZZ_VERSION: "0.13.2"
@@ -71,7 +76,7 @@ jobs:
           node --test scripts/link-shared.test.mjs
           node scripts/link-shared.mjs --name rust-shared --target ../../shared --strict
       - name: Workflow guards
-        run: node --test .github/scripts/release-workflow.test.mjs .github/scripts/fuzz-workflow.test.mjs
+        run: node --test .github/scripts/release-workflow.test.mjs .github/scripts/fuzz-workflow.test.mjs .github/scripts/ci-workflow.test.mjs
       - name: Version script
         run: |
           node --test .github/scripts/version.test.mjs
@@ -79,7 +84,30 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
-      - run: cargo deny check
+      - run: cargo deny check licenses bans sources
+
+  # Security advisories and yanked crates are reported on every run but never fail it: a new advisory
+  # against a dependency must not block unrelated work (it shows as a failed job with a warning).
+  # (The shared-checkout step joins this job, like wasm and worker, once a crate depends on the private shared
+  # crates: cargo-deny reads the whole workspace metadata.)
+  advisories:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (no version tags; toolchain is set by input)
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
+          save-if: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
+      - name: Install cargo-deny
+        run: cargo install --locked cargo-deny --version "$CARGO_DENY_VERSION"
+      - run: cargo deny check advisories
 
   wasm:
     runs-on: ubuntu-latest
@@ -101,11 +129,30 @@ jobs:
           node-version: "22"
       - name: Install wasm-pack
         run: cargo install --locked wasm-pack --version "$WASM_PACK_VERSION"
+      # wasm-pack is told not to download anything (--mode no-install below): wasm-bindgen is the CLI that
+      # matches the wasm-bindgen crate in Cargo.lock (built from the crates.io source), wasm-opt is the pinned
+      # binaryen release checked against its SHA-256.
+      - name: Install pinned wasm-bindgen and wasm-opt
+        run: |
+          set -euo pipefail
+          wbg="$(sed -n '/^name = "wasm-bindgen"$/{n;s/^version = "\(.*\)"$/\1/p;q}' Cargo.lock)"
+          # the CLI must match the wasm-bindgen crate: refuse to guess when the lockfile holds several
+          [ "$(grep -c '^name = "wasm-bindgen"$' Cargo.lock)" = 1 ] || { echo "Cargo.lock has more than one wasm-bindgen entry" >&2; exit 1; }
+          [[ "$wbg" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "cannot read the wasm-bindgen version from Cargo.lock" >&2; exit 1; }
+          cargo install --locked wasm-bindgen-cli --version "$wbg"
+          archive="$RUNNER_TEMP/binaryen.tar.gz"
+          curl -fsSL -o "$archive" "https://github.com/WebAssembly/binaryen/releases/download/${BINARYEN_VERSION}/binaryen-${BINARYEN_VERSION}-x86_64-linux.tar.gz"
+          echo "${BINARYEN_SHA256}  ${archive}" | sha256sum --check
+          mkdir -p "$RUNNER_TEMP/binaryen"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/binaryen" --strip-components=1
+          echo "$RUNNER_TEMP/binaryen/bin" >> "$GITHUB_PATH"
+          wasm-bindgen --version
+          "$RUNNER_TEMP/binaryen/bin/wasm-opt" --version
       # Do not set RUSTFLAGS here: it would replace the simd128 flag from .cargo/config.toml.
       - name: Build the browser package
-        run: wasm-pack build crates/wasm --target web --release
+        run: wasm-pack build crates/wasm --target web --release --mode no-install
       - name: wasm-pack tests (Node)
-        run: wasm-pack test --node --release crates/wasm
+        run: wasm-pack test --node --release --mode no-install crates/wasm
       # Also asserts the module's memory maximum is 32768 pages (2 GiB) and that it uses SIMD.
       - name: JS package tests
         run: node --test crates/wasm/tests/glue.test.mjs

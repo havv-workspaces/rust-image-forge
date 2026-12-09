@@ -32,3 +32,13 @@ test("no job but publish gets a write token, in any spelling", () => {
   assert.doesNotMatch(others, /\{[^}]*write[^}]*\}/);
   assert.match(release, /^permissions:\n  contents: read$/m);
 });
+
+test("the publish job attests both tarballs with a pinned action and the minimum extra permissions", () => {
+  const publish = job("publish");
+  assert.match(publish, /uses: actions\/attest-build-provenance@[0-9a-f]{40}/);
+  assert.match(publish, /subject-path:/);
+  assert.match(publish, /^      id-token: write$/m);
+  assert.match(publish, /^      attestations: write$/m);
+  // the attestation must come before the release is created, so a release never exists without one
+  assert.ok(publish.indexOf("attest-build-provenance") < publish.indexOf("gh release create"));
+});
