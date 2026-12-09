@@ -21,6 +21,14 @@ database_name = "image-forge"
 database_id = "00000000-0000-0000-0000-000000000000"
 migrations_dir = "migrations"
 
+# One shared bucket (the Worker passes a constant key, never anything from the request): at most 300
+# POSTs per 60 s per Cloudflare location, to protect the D1 write budget. Over the limit the
+# Worker answers 429. period must be 10 or 60.
+[[ratelimits]]
+name = "EVENTS_LIMIT"
+namespace_id = "417017"
+simple = { limit = 300, period = 60 }
+
 [triggers]
 # Daily cleanup of rows older than 7 days (CLEANUP_SQL).
 crons = ["17 3 * * *"]

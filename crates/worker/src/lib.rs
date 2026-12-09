@@ -1,6 +1,8 @@
 //! Cloudflare Worker glue over `image-forge-stats`.
 //!
-//! - `POST /api/events`: capped body read -> `parse_events` -> `aggregate` -> one D1
+//! - `POST /api/events`: first the `EVENTS_LIMIT` rate limiter (one constant key, so it guards the D1
+//!   write budget and cannot tell clients apart; every POST counts, valid or not; over the limit ->
+//!   `429`; no binding or a limiter error -> allowed), then the capped body read -> `parse_events` -> `aggregate` -> one D1
 //!   `batch()` of bound `UPSERT_SQL` statements (one per counter) -> `204`. D1 failures
 //!   are swallowed (best-effort counters): the answer is still `204`.
 //! - Any other method on `/api/events` (HEAD and OPTIONS included): `405` with
@@ -29,6 +31,29 @@ use worker::{D1PreparedStatement, Env, Method, Request, Response, Result};
 pub const EVENTS_PATH: &str = "/api/events";
 /// D1 binding name (wrangler config).
 pub const DB_BINDING: &str = "DB";
+/// Rate-limit binding name (wrangler config, `[[ratelimits]]`).
+pub const RATE_LIMIT_BINDING: &str = "EVENTS_LIMIT";
+/// The one bucket every request counts against. Deliberately constant: it protects the D1 write
+/// budget, it does not (and must not) tell clients apart, so no IP or header is ever read for it.
+pub const RATE_LIMIT_KEY: &str = "events";
+/// Status for a request over the limit.
+pub const TOO_MANY_STATUS: u16 = 429;
+
+/// What the limiter says about a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decision {
+    Allow,
+    TooMany,
+}
+
+/// `Some(success)` is the limiter's answer; `None` (binding missing or the call failed) allows:
+/// the counters are best-effort and a limiter hiccup must not turn into an outage.
+pub fn decide(limiter_success: Option<bool>) -> Decision {
+    match limiter_success {
+        Some(false) => Decision::TooMany,
+        Some(true) | None => Decision::Allow,
+    }
+}
 
 /// Headers set on every response the Worker builds.
 pub const API_HEADERS: [(&str, &str); 4] = [
@@ -161,7 +186,31 @@ async fn record(env: &Env, counters: &[Counter]) {
     let _ = db.batch(statements).await;
 }
 
+/// The status to answer with instead of processing the request, if any.
+pub fn gate(decision: Decision) -> Option<u16> {
+    match decision {
+        Decision::Allow => None,
+        Decision::TooMany => Some(TOO_MANY_STATUS),
+    }
+}
+
+/// Asks the rate limiter (if bound) before any body is read.
+async fn limiter_decision(env: &Env) -> Decision {
+    let answer = match env.rate_limiter(RATE_LIMIT_BINDING) {
+        Ok(limiter) => limiter
+            .limit(RATE_LIMIT_KEY.to_string())
+            .await
+            .ok()
+            .map(|o| o.success),
+        Err(_) => None,
+    };
+    decide(answer)
+}
+
 async fn post_events(mut req: Request, env: &Env) -> Result<Response> {
+    if let Some(status) = gate(limiter_decision(env).await) {
+        return api_response(status);
+    }
     if declared_too_large(content_length(&req).as_deref()) {
         return api_response(413);
     }
@@ -295,6 +344,31 @@ mod tests {
             big.push(&vec![0; MAX_BODY_BYTES + 1]),
             Err(StatsError::TooLarge)
         );
+    }
+
+    #[test]
+    fn rate_limit_decision_never_fails_closed() {
+        assert_eq!(decide(Some(true)), Decision::Allow);
+        assert_eq!(decide(Some(false)), Decision::TooMany);
+        // Binding missing (older runtime, local run) or the call failed: counters stay best-effort.
+        assert_eq!(decide(None), Decision::Allow);
+    }
+
+    #[test]
+    fn over_the_limit_is_answered_with_429_before_anything_else() {
+        assert_eq!(gate(Decision::TooMany), Some(429));
+        assert_eq!(gate(Decision::Allow), None);
+    }
+
+    #[test]
+    fn local_wrangler_config_declares_the_binding_the_code_asks_for() {
+        // A renamed binding would make the limiter silently inert (the lookup failing means "allow"),
+        // so the name in code and in this repo's config must match, with a constant-key-sized budget.
+        let cfg = include_str!("../../../wrangler.toml");
+        assert!(cfg.contains("[[ratelimits]]"));
+        assert!(cfg.contains(&format!("name = \"{RATE_LIMIT_BINDING}\"")));
+        assert!(cfg.contains("simple = { limit = 300, period = 60 }"));
+        assert_eq!(RATE_LIMIT_KEY, "events");
     }
 
     #[test]
