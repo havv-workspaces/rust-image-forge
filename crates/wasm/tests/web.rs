@@ -352,3 +352,116 @@ fn max_size_noise_jpeg_converts_to_png() {
     );
     assert_eq!(&png[..4], &[0x89, b'P', b'N', b'G']);
 }
+
+fn inspect(bytes: &[u8]) -> Result<JsValue, JsError> {
+    api::inspect(&u8a(bytes))
+}
+
+fn strip_metadata(bytes: &[u8], keep_icc: bool) -> Result<Vec<u8>, JsError> {
+    api::strip_metadata(&u8a(bytes), &keep_icc.into())
+}
+
+fn convert_to_target(bytes: &[u8], options: JsValue, target: f64) -> Result<JsValue, JsError> {
+    api::convert_to_target(&u8a(bytes), &options, &target.into())
+}
+
+#[wasm_bindgen_test]
+fn inspect_reports_what_the_file_declares() {
+    let plain = inspect(&fixtures::jpeg(16, 16, 80)).unwrap();
+    assert_eq!(get(&plain, "format").as_string().as_deref(), Some("jpeg"));
+    assert_eq!(get(&plain, "hasExif").as_bool(), Some(false));
+    assert_eq!(get(&get(&plain, "c2pa"), "present").as_bool(), Some(false));
+
+    let rotated = inspect(&fixtures::jpeg_with_orientation(16, 16, 6)).unwrap();
+    assert_eq!(get(&rotated, "hasExif").as_bool(), Some(true));
+    assert_eq!(get(&rotated, "orientation").as_f64(), Some(6.0));
+
+    let all = inspect(&fixtures::jpeg_with_all_metadata()).unwrap();
+    assert_eq!(get(&all, "hasXmp").as_bool(), Some(true));
+    assert_eq!(get(&all, "hasIcc").as_bool(), Some(true));
+    let png = inspect(&fixtures::png_with_all_metadata()).unwrap();
+    assert_eq!(get(&png, "format").as_string().as_deref(), Some("png"));
+    assert_eq!(get(&png, "hasXmp").as_bool(), Some(true));
+}
+
+#[wasm_bindgen_test]
+fn inspect_and_strip_errors_are_fixed_codes() {
+    assert_eq!(message(inspect(b"hello").unwrap_err()), "unknown_format");
+    assert_eq!(
+        message(strip_metadata(b"hello", true).unwrap_err()),
+        "unknown_format"
+    );
+    let mut jpeg = fixtures::jpeg_with_all_metadata();
+    jpeg.truncate(30);
+    assert_eq!(message(inspect(&jpeg).unwrap_err()), "corrupt");
+    assert_eq!(message(strip_metadata(&jpeg, true).unwrap_err()), "corrupt");
+    let e = api::strip_metadata(&u8a(&fixtures::jpeg(8, 8, 80)), &JsValue::from_str("yes"))
+        .unwrap_err();
+    assert_eq!(message(e), "bad_options");
+}
+
+#[wasm_bindgen_test]
+fn strip_metadata_removes_xmp_keeps_the_picture_and_honours_the_icc_flag() {
+    let src = fixtures::jpeg_with_all_metadata();
+    let kept = strip_metadata(&src, true).unwrap();
+    let info = inspect(&kept).unwrap();
+    assert_eq!(get(&info, "hasXmp").as_bool(), Some(false));
+    assert_eq!(get(&info, "hasIcc").as_bool(), Some(true));
+    let dropped = strip_metadata(&src, false).unwrap();
+    assert_eq!(
+        get(&inspect(&dropped).unwrap(), "hasIcc").as_bool(),
+        Some(false)
+    );
+    // still a decodable image of the same size
+    let png = convert(&dropped, opts(r#"{"target":"png"}"#)).unwrap();
+    assert_eq!(&png[..4], &[0x89, b'P', b'N', b'G']);
+    assert!(dropped.len() < src.len());
+}
+
+#[wasm_bindgen_test]
+fn dhash_rgba_is_sixteen_hex_digits_and_checks_its_input() {
+    let h = api::dhash_rgba(rgba_of(32, 32).as_ref(), &32u32.into(), &32u32.into()).unwrap();
+    assert_eq!(h.len(), 16);
+    assert!(h.chars().all(|c| c.is_ascii_hexdigit()));
+    let e = api::dhash_rgba(rgba_of(32, 32).as_ref(), &31u32.into(), &32u32.into()).unwrap_err();
+    assert_eq!(message(e), "corrupt");
+    let e = api::dhash_rgba(
+        Uint8Array::new_with_length(0).as_ref(),
+        &0u32.into(),
+        &0u32.into(),
+    )
+    .unwrap_err();
+    assert_eq!(message(e), "corrupt");
+}
+
+#[wasm_bindgen_test]
+fn convert_to_target_finds_a_jpeg_quality_that_fits() {
+    let src = fixtures::png_of(&fixtures::gradient(128, 128));
+    let big = convert_to_target(&src, opts(r#"{"target":"jpeg"}"#), 100_000_000.0).unwrap();
+    assert_eq!(get(&big, "reached").as_bool(), Some(true));
+    assert_eq!(get(&big, "quality").as_f64(), Some(100.0));
+    let full = get(&big, "bytes").unchecked_into::<Uint8Array>().length();
+    let budget = f64::from(full / 2);
+    let fit = convert_to_target(&src, opts(r#"{"target":"jpeg"}"#), budget).unwrap();
+    assert_eq!(get(&fit, "reached").as_bool(), Some(true));
+    assert!(f64::from(get(&fit, "bytes").unchecked_into::<Uint8Array>().length()) <= budget);
+    let tiny = convert_to_target(&src, opts(r#"{"target":"jpeg"}"#), 10.0).unwrap();
+    assert_eq!(get(&tiny, "reached").as_bool(), Some(false));
+    assert_eq!(get(&tiny, "quality").as_f64(), Some(1.0));
+}
+
+#[wasm_bindgen_test]
+fn convert_to_target_refuses_other_targets_and_bad_budgets() {
+    let src = fixtures::png(8, 8, [1, 2, 3, 255]);
+    assert_eq!(
+        message(convert_to_target(&src, opts(r#"{"target":"png"}"#), 1000.0).unwrap_err()),
+        "unsupported"
+    );
+    for bad in [0.0, -5.0, f64::NAN, f64::INFINITY, 1.5, 4_294_967_296.0] {
+        assert_eq!(
+            message(convert_to_target(&src, opts(r#"{"target":"jpeg"}"#), bad).unwrap_err()),
+            "bad_options",
+            "{bad}"
+        );
+    }
+}

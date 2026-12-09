@@ -336,6 +336,11 @@ fn convert_survives_mutated_images_in_every_target() {
 }
 
 #[test]
+fn metadata_reading_and_stripping_survive_mutated_images() {
+    drive("meta", runs::meta_run, &seeds::image_seeds(), 9, 600, plain);
+}
+
+#[test]
 fn stats_parse_events_survives_mutated_json() {
     drive(
         "stats_parse_events",

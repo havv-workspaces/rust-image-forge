@@ -40,7 +40,8 @@ test("the smoke job in ci.yml and this workflow use the same cargo-fuzz version"
 test("every action is pinned by commit SHA and cargo-fuzz by exact version", () => {
   const uses = [...fuzz.matchAll(/uses:\s*(\S+)/g)].map((m) => m[1]);
   assert.ok(uses.length >= 3);
-  for (const u of uses) assert.match(u, /@[0-9a-f]{40}$/, u);
+  // local composite actions (./.github/actions/...) are part of this repo; everything else is pinned by SHA
+  for (const u of uses.filter((x) => !x.startsWith("./"))) assert.match(u, /@[0-9a-f]{40}$/, u);
   assert.match(fuzz, /install --locked cargo-fuzz --version "\$CARGO_FUZZ_VERSION"/);
 });
 

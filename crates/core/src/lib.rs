@@ -11,9 +11,16 @@ mod pipeline;
 mod probe;
 mod resize;
 mod svg;
+mod target;
 
 pub use error::ForgeError;
 pub use format::Format;
 pub use options::Options;
 pub use pipeline::{AVIF_MAX_ENCODE_PIXELS, convert, encode, prepare, prepare_rgba};
 pub use probe::{Limits, Probe, probe, sniff};
+pub use target::{MAX_TARGET_ENCODES, Targeted, encode_to_target};
+
+/// Metadata reading and stripping (JPEG, PNG, WebP), from the shared library.
+pub use shared_img_meta as img_meta;
+/// Perceptual hashing, from the shared library.
+pub use shared_phash as phash;

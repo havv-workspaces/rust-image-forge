@@ -53,8 +53,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # Private shared crates at the commit pinned in shared.lock (read-only deploy key). Only this job
-      # needs them until a crate depends on them; wasm/worker jobs gain the same step then.
+      # Private shared crates at the commit pinned in shared.lock (read-only deploy key). The core crate depends on
+      # them by path, so every job that loads the Cargo workspace needs this step.
       - uses: ./.github/actions/shared-checkout
         with:
           ssh-key: ${{ secrets.RUST_SHARED_DEPLOY_KEY }}
@@ -88,8 +88,6 @@ jobs:
 
   # Security advisories and yanked crates are reported on every run but never fail it: a new advisory
   # against a dependency must not block unrelated work (it shows as a failed job with a warning).
-  # (The shared-checkout step joins this job, like wasm and worker, once a crate depends on the private shared
-  # crates: cargo-deny reads the whole workspace metadata.)
   advisories:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -98,6 +96,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/shared-checkout
+        with:
+          ssh-key: ${{ secrets.RUST_SHARED_DEPLOY_KEY }}
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (no version tags; toolchain is set by input)
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
@@ -116,6 +117,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/shared-checkout
+        with:
+          ssh-key: ${{ secrets.RUST_SHARED_DEPLOY_KEY }}
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (no version tags; toolchain is set by input)
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
@@ -187,6 +191,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/shared-checkout
+        with:
+          ssh-key: ${{ secrets.RUST_SHARED_DEPLOY_KEY }}
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (no version tags; toolchain is set by input)
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
@@ -271,6 +278,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/shared-checkout
+        with:
+          ssh-key: ${{ secrets.RUST_SHARED_DEPLOY_KEY }}
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (no version tags; toolchain is set by input)
         with:
           # Floating nightly on purpose (libFuzzer needs it); the fuzz job is not a release gate.
@@ -289,6 +299,9 @@ jobs:
       - name: Fuzz convert
         if: ${{ !cancelled() }}
         run: cargo +nightly fuzz run convert -- -max_total_time=60
+      - name: Fuzz meta
+        if: ${{ !cancelled() }}
+        run: cargo +nightly fuzz run meta -- -max_total_time=60
       - name: Fuzz stats_parse_events
         if: ${{ !cancelled() }}
         run: cargo +nightly fuzz run stats_parse_events -- -max_total_time=60

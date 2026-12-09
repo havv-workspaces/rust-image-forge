@@ -17,6 +17,9 @@ svgtypes = { version = "0.16", default-features = false }
 qcms = { version = "0.3", default-features = false }
 resvg = { version = "=0.49.0", default-features = false }
 serde = { version = "1", features = ["derive"] }
+# Private shared crates, linked into vendor/ by scripts/link-shared.mjs (a pinned checkout in CI).
+shared-img-meta = { path = "../../vendor/rust-shared/crates/img-meta" }
+shared-phash = { path = "../../vendor/rust-shared/crates/phash" }
 
 [dev-dependencies]
 flate2 = "1"

@@ -29,11 +29,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [probe, convert, stats_parse_events]
+        target: [probe, convert, stats_parse_events, meta]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/shared-checkout
+        with:
+          ssh-key: ${{ secrets.RUST_SHARED_DEPLOY_KEY }}
       - name: Read the pinned nightly
         id: nightly
         run: |

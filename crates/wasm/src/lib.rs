@@ -43,6 +43,32 @@ export interface ProbeResult {
   animated: boolean;
 }
 
+export interface Inspection {
+  format: "jpeg" | "png" | "webp";
+  hasExif: boolean;
+  hasGps: boolean;
+  /** Decimal degrees, when the file carries a readable position. */
+  gps?: { lat: number; lon: number };
+  camera?: string;
+  /** DateTimeOriginal as the camera wrote it. */
+  takenAt?: string;
+  software?: string;
+  orientation?: number;
+  hasXmp: boolean;
+  hasIptc: boolean;
+  hasIcc: boolean;
+  /** Content Credentials (C2PA) manifest store present in the file. */
+  c2pa: { present: boolean; bytes: number };
+}
+
+export interface TargetResult {
+  bytes: Uint8Array;
+  /** JPEG quality (1..=100) that was used. */
+  quality: number;
+  /** False when even quality 1 is over the budget: `bytes` is then the smallest result. */
+  reached: boolean;
+}
+
 export interface Prepared {
   width: number;
   height: number;
@@ -239,6 +265,42 @@ struct ProbeResult {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InspectionJs {
+    format: &'static str,
+    has_exif: bool,
+    has_gps: bool,
+    gps: Option<GpsJs>,
+    camera: Option<String>,
+    taken_at: Option<String>,
+    software: Option<String>,
+    orientation: Option<u16>,
+    has_xmp: bool,
+    has_iptc: bool,
+    has_icc: bool,
+    c2pa: C2paJs,
+}
+
+#[derive(Serialize)]
+struct GpsJs {
+    lat: f64,
+    lon: f64,
+}
+
+#[derive(Serialize)]
+struct C2paJs {
+    present: bool,
+    bytes: usize,
+}
+
+#[derive(Serialize)]
+struct TargetResult<'a> {
+    bytes: Bytes<'a>,
+    quality: u8,
+    reached: bool,
+}
+
+#[derive(Serialize)]
 struct Prepared<'a> {
     width: u32,
     height: u32,
@@ -280,6 +342,124 @@ pub fn probe(
         width: p.width,
         height: p.height,
         animated: p.animated,
+    })
+    .map_err(throw)
+}
+
+fn meta_error(e: image_forge_core::img_meta::MetaError) -> Code {
+    match e {
+        image_forge_core::img_meta::MetaError::Unknown => ForgeError::UnknownFormat.code(),
+        image_forge_core::img_meta::MetaError::Corrupt => corrupt("metadata container is damaged"),
+    }
+}
+
+/// What a JPEG, PNG or WebP declares about itself: EXIF (position, camera, time, software, orientation),
+/// XMP, IPTC, ICC and Content Credentials presence. Header parsing only; no pixel decode.
+#[wasm_bindgen(unchecked_return_type = "Inspection")]
+pub fn inspect(
+    #[wasm_bindgen(unchecked_param_type = "Uint8Array")] bytes: &JsValue,
+) -> Result<JsValue, JsError> {
+    use image_forge_core::img_meta::{C2paPresence, Format as MetaFormat};
+    let limits = Limits::default();
+    let bytes = read_input(bytes, &limits).map_err(throw)?;
+    let i = image_forge_core::img_meta::inspect(&bytes).map_err(|e| throw(meta_error(e)))?;
+    to_js(&InspectionJs {
+        format: match i.format {
+            MetaFormat::Jpeg => "jpeg",
+            MetaFormat::Png => "png",
+            MetaFormat::WebP => "webp",
+        },
+        has_exif: i.has_exif,
+        has_gps: i.has_gps,
+        gps: i.gps.map(|(lat, lon)| GpsJs { lat, lon }),
+        camera: i.camera,
+        taken_at: i.taken_at,
+        software: i.software,
+        orientation: i.orientation,
+        has_xmp: i.has_xmp,
+        has_iptc: i.has_iptc,
+        has_icc: i.has_icc,
+        c2pa: match i.c2pa {
+            C2paPresence::None => C2paJs {
+                present: false,
+                bytes: 0,
+            },
+            C2paPresence::Present { bytes } => C2paJs {
+                present: true,
+                bytes,
+            },
+        },
+    })
+    .map_err(throw)
+}
+
+/// The same file without personal metadata (EXIF, XMP, IPTC, comments, Content Credentials, trailing data);
+/// pixels are untouched and the EXIF orientation is kept. `keepIcc` keeps the colour profile.
+#[wasm_bindgen(js_name = stripMetadata)]
+pub fn strip_metadata(
+    #[wasm_bindgen(unchecked_param_type = "Uint8Array")] bytes: &JsValue,
+    #[wasm_bindgen(unchecked_param_type = "boolean")] keep_icc: &JsValue,
+) -> Result<Vec<u8>, JsError> {
+    let keep_icc = keep_icc.as_bool().ok_or(BAD_OPTIONS).map_err(throw)?;
+    let limits = Limits::default();
+    let bytes = read_input(bytes, &limits).map_err(throw)?;
+    image_forge_core::img_meta::strip(&bytes, keep_icc).map_err(|e| throw(meta_error(e)))
+}
+
+/// Difference hash (16 hex digits) of straight-alpha RGBA8 pixels, for finding duplicates: two images are
+/// likely the same when the Hamming distance of their hashes is at most 6.
+#[wasm_bindgen(js_name = dhashRgba)]
+pub fn dhash_rgba(
+    #[wasm_bindgen(unchecked_param_type = "Uint8Array")] rgba: &JsValue,
+    #[wasm_bindgen(unchecked_param_type = "number")] width: &JsValue,
+    #[wasm_bindgen(unchecked_param_type = "number")] height: &JsValue,
+) -> Result<String, JsError> {
+    let limits = Limits::default();
+    let src = byte_array(rgba).map_err(throw)?;
+    let (width, height) = (
+        dimension(width).map_err(throw)?,
+        dimension(height).map_err(throw)?,
+    );
+    let len = src.length(); // read once
+    rgba_len(u64::from(len), width, height, &limits).map_err(throw)?;
+    let pixels = copy_in(&src, len).map_err(throw)?;
+    let hash = image_forge_core::phash::dhash_rgba(&pixels, width, height)
+        .ok_or_else(|| throw(corrupt("rgba buffer size mismatch")))?;
+    Ok(format!("{hash:016x}"))
+}
+
+/// JPEG output at the highest quality whose size is at most `targetBytes` (`options.quality` is ignored; at
+/// most 8 encodes). Only the `jpeg` target is supported here: WebP's lossy encoder is the browser's.
+#[wasm_bindgen(js_name = convertToTarget, unchecked_return_type = "TargetResult")]
+pub fn convert_to_target(
+    #[wasm_bindgen(unchecked_param_type = "Uint8Array")] bytes: &JsValue,
+    #[wasm_bindgen(unchecked_param_type = "Options")] options: &JsValue,
+    #[wasm_bindgen(unchecked_param_type = "number")] target_bytes: &JsValue,
+) -> Result<JsValue, JsError> {
+    let opts = self::options(options).map_err(throw)?;
+    // refuse before any decoding: only JPEG has a quality search in the core
+    if opts.target != Format::Jpeg {
+        return Err(throw(
+            ForgeError::Unsupported {
+                format: opts.target,
+                write: true,
+            }
+            .code(),
+        ));
+    }
+    let budget = match target_bytes.as_f64() {
+        Some(f) if f.fract() == 0.0 && (1.0..=f64::from(u32::MAX)).contains(&f) => f as usize,
+        _ => return Err(throw(BAD_OPTIONS)),
+    };
+    let limits = Limits::default();
+    let bytes = read_input(bytes, &limits).map_err(throw)?;
+    let img = image_forge_core::prepare(&bytes, &opts, &limits).map_err(|e| throw(e.code()))?;
+    drop(bytes);
+    let t = image_forge_core::encode_to_target(&img, &opts, budget).map_err(|e| throw(e.code()))?;
+    to_js(&TargetResult {
+        bytes: Bytes(&t.bytes),
+        quality: t.quality,
+        reached: t.reached,
     })
     .map_err(throw)
 }

@@ -90,3 +90,16 @@ pub fn stats_parse_events_run(data: &[u8]) {
         "aggregate not sorted or has duplicate pairs"
     );
 }
+
+/// Metadata reading and stripping: never a panic, anything that inspects also strips, and the stripped file
+/// inspects again without position, XMP or IPTC and keeps its container format.
+pub fn meta_run(data: &[u8]) {
+    use image_forge_core::img_meta;
+    if let Ok(info) = img_meta::inspect(data) {
+        let stripped = img_meta::strip(data, true).expect("a file that inspects also strips");
+        let again = img_meta::inspect(&stripped).expect("a stripped file inspects");
+        assert!(!again.has_gps && !again.has_xmp && !again.has_iptc && again.gps.is_none());
+        assert_eq!(again.format, info.format);
+    }
+    let _ = img_meta::strip(data, false);
+}

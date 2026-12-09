@@ -47,3 +47,17 @@ test("CI runs every workflow guard test in .github/scripts", () => {
 test("the wasm-bindgen version is read from exactly one Cargo.lock entry", () => {
   assert.match(job("wasm"), /grep -c '\^name = "wasm-bindgen"\$' Cargo\.lock/);
 });
+
+test("every job that loads the Cargo workspace checks the shared crates out first", () => {
+  // `vendor/rust-shared` is a path dependency of the core crate: cargo needs it for any command, even cargo deny
+  for (const name of ["check", "advisories", "wasm", "worker", "fuzz"]) {
+    assert.match(job(name), /uses: \.\/\.github\/actions\/shared-checkout/, `job ${name}`);
+  }
+});
+
+test("the fuzz workflow does too, and fuzzes the metadata target", () => {
+  const fuzz = readFileSync(join(root, ".github", "workflows", "fuzz.yml"), "utf8").replace(/\r\n/g, "\n");
+  assert.match(fuzz, /uses: \.\/\.github\/actions\/shared-checkout/);
+  assert.match(fuzz, /RUST_SHARED_DEPLOY_KEY/);
+  assert.match(ci, /cargo \+nightly fuzz run meta/);
+});
