@@ -61,6 +61,8 @@ jobs:
     permissions:
       contents: read
     uses: ./.github/workflows/ci.yml
+    secrets:
+      RUST_SHARED_DEPLOY_KEY: ${{ secrets.RUST_SHARED_DEPLOY_KEY }}
 
   publish:
     needs: [decide, checks]

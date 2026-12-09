@@ -1,0 +1,45 @@
+name: shared-checkout
+description: Checks out the private rust-shared library at the commit pinned in shared.lock (read-only deploy key)
+
+inputs:
+  ssh-key:
+    description: Read-only deploy key of havv-workspaces/rust-shared
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Require the deploy key
+      shell: bash
+      env:
+        KEY: ${{ inputs.ssh-key }}
+      run: |
+        if [ -z "$KEY" ]; then
+          echo "The rust-shared deploy key is not available to this run (fork and some bot PRs get no secrets); the private library cannot be checked out." >&2
+          exit 1
+        fi
+    - name: Read shared.lock
+      id: lock
+      shell: bash
+      run: |
+        set -euo pipefail
+        sha="$(node -e "console.log(JSON.parse(require('fs').readFileSync('shared.lock','utf8'))['rust-shared'])")"
+        [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "shared.lock: rust-shared must be a 40-character lowercase hex SHA" >&2; exit 1; }
+        echo "sha=$sha" >> "$GITHUB_OUTPUT"
+    - id: checkout
+      continue-on-error: true
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        repository: havv-workspaces/rust-shared
+        ref: ${{ steps.lock.outputs.sha }}
+        ssh-key: ${{ inputs.ssh-key }}
+        path: vendor/rust-shared
+        persist-credentials: false
+    - name: Explain a failed checkout
+      if: steps.checkout.outcome == 'failure'
+      shell: bash
+      env:
+        SHA: ${{ steps.lock.outputs.sha }}
+      run: |
+        echo "rust-shared checkout failed (see the checkout step above for the cause). Common causes: shared.lock SHA $SHA is not pushed to rust-shared, or the deploy key was rotated." >&2
+        exit 1

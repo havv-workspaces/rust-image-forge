@@ -3,7 +3,8 @@ name: ci
 # Checks on every push to dev and on pull requests; also called by release.yml (workflow_call)
 # so a release runs exactly the same checks and publishes exactly the artifacts built here.
 #
-# Security posture: read-only token, no secrets, no pull_request_target, every third-party
+# Security posture: read-only token, one read-only deploy key (RUST_SHARED_DEPLOY_KEY, private shared
+# crates; fork PRs get no secrets), no pull_request_target, every third-party
 # action pinned by commit SHA (Dependabot keeps the pins current), tool versions pinned.
 # Nothing here logs in to Cloudflare or deploys: wrangler only runs with --local.
 on:
@@ -11,6 +12,9 @@ on:
     branches: [dev]
   pull_request:
   workflow_call:
+    secrets:
+      RUST_SHARED_DEPLOY_KEY:
+        required: false
 
 permissions:
   contents: read
@@ -44,6 +48,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # Private shared crates at the commit pinned in shared.lock (read-only deploy key). Only this job
+      # needs them until a crate depends on them; wasm/worker jobs gain the same step then.
+      - uses: ./.github/actions/shared-checkout
+        with:
+          ssh-key: ${{ secrets.RUST_SHARED_DEPLOY_KEY }}
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (no version tags; toolchain is set by input)
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
@@ -57,6 +66,10 @@ jobs:
           node-version: "22"
       - name: Install cargo-deny
         run: cargo install --locked cargo-deny --version "$CARGO_DENY_VERSION"
+      - name: Shared pin and link scripts
+        run: |
+          node --test scripts/link-shared.test.mjs
+          node scripts/link-shared.mjs --name rust-shared --target ../../shared --strict
       - name: Version script
         run: |
           node --test .github/scripts/version.test.mjs
