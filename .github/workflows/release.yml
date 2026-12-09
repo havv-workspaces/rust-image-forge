@@ -6,10 +6,13 @@ name: release
 #
 # Releases come from `main` only. It must be the repository's default branch, because scheduled
 # workflows only run there; the `decide` job refuses any other ref (also for workflow_dispatch
-# on another branch). There is
-# no version-bump workflow and no bot commit: the owner bumps the version on dev and promotes
-# dev to main. Only the `publish` job has a write token; it runs no repository code, it only
-# attaches the artifacts that the checked jobs built.
+# on another branch). There is no version-bump workflow and no bot commit: the owner bumps the
+# version on dev and promotes dev to main. Only the `publish` job has a write token; it runs no
+# repository code, it only attaches the artifacts that the checked jobs built.
+#
+# Required repository settings (set by the owner, not by this file): environment `release` with the
+# deployment branch policy limited to `main` and NO required reviewers or wait timer (an approval
+# would stall the unattended nightly run), and the ruleset `protect-tags` on `refs/tags/v*`.
 on:
   schedule:
     - cron: "17 2 * * *"
@@ -69,6 +72,9 @@ jobs:
     if: needs.decide.outputs.go == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # The environment only accepts the main branch (deployment branch policy), so a release cannot be
+    # published from any other ref, whatever the workflow input says.
+    environment: release
     permissions:
       contents: write
     steps:
