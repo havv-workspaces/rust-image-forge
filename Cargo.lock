@@ -1672,7 +1672,7 @@ dependencies = [
 
 [[package]]
 name = "image-forge-avif"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "image-forge-core",
  "js-sys",
@@ -1682,7 +1682,7 @@ dependencies = [
 
 [[package]]
 name = "image-forge-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "criterion",
  "flate2",
@@ -1703,7 +1703,7 @@ dependencies = [
 
 [[package]]
 name = "image-forge-provenance"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "c2pa",
  "js-sys",
@@ -1716,7 +1716,7 @@ dependencies = [
 
 [[package]]
 name = "image-forge-stats"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "image-forge-core",
  "serde",
@@ -1726,7 +1726,7 @@ dependencies = [
 
 [[package]]
 name = "image-forge-wasm"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "flate2",
  "image",
@@ -1740,7 +1740,7 @@ dependencies = [
 
 [[package]]
 name = "image-forge-worker"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "futures-util",
  "image-forge-stats",
