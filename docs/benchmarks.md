@@ -73,14 +73,44 @@ browser, the copies JavaScript makes when passing buffers across the wasm bounda
 test inputs are smooth gradients, so output sizes (not peak heap, which is set by pixel
 counts) differ for real photographs.
 
-## WebAssembly
+## WebAssembly in the browser
 
-Nothing above was measured in wasm. The Task 5 review ran a real AVIF encode inside wasm
-under Node and reported about 3 s per megapixel (a 16 MP AVIF in about 50 s), from one
-run on a desktop (source: `.superpowers/sdd/2026-12-06-image-forge-core/task-5-report.md`,
-section on the `crates/wasm/tests` AVIF test). That is roughly 1.6 times the native figure
-above, but the two were taken on different runs, so it is only indicative. Other
-formats were not timed in wasm.
+Measured in a real browser, in wasm, on the machine above (2026-12-10). Command, from the
+web repository (`react/apps/image-forge`, needs `vendor/wasm` from `pnpm forge:fetch` or a
+local build):
+
+```
+node e2e/bench.mjs --runs 5
+```
+
+Browser: Microsoft Edge 158.0.4370.61; runs per case: 5 (plus one warm-up); web commit 7d45a7b; 2026-12-10. Inputs are deterministic noisy
+gradients (a diagonal gradient plus xorshift noise) generated in the page and encoded to PNG by the
+package; each case runs in a fresh page, one warm-up call is discarded, the median of the timed
+runs is reported. The conversion is the whole `convert` call (decode, encode) on the page's main
+thread; the "browser encoder" rows are `prepare` plus `OffscreenCanvas.convertToBlob`, which is the
+path the app uses for lossy WebP. "wasm heap after" is the size of the module's linear memory after
+the last run (wasm memory never shrinks, so it is a high-water mark).
+
+| Output | Input | Median | Fastest | Output size | wasm heap after |
+|---|---|---|---|---|---|
+| JPEG q80 | PNG 1155x866 (1 MP, 2.7 MiB) | 48 ms | 40 ms | 343 KiB | 17 MiB |
+| JPEG q80 | PNG 2309x1732 (4 MP, 11.0 MiB) | 160 ms | 158 ms | 1352 KiB | 65 MiB |
+| JPEG q80 | PNG 4000x3000 (12 MP, 32.9 MiB) | 564 ms | 562 ms | 4028 KiB | 220 MiB |
+| WebP (lossless, wasm) | PNG 1155x866 (1 MP, 2.7 MiB) | 18 ms | 18 ms | 2238 KiB | 17 MiB |
+| WebP (lossless, wasm) | PNG 2309x1732 (4 MP, 11.0 MiB) | 71 ms | 71 ms | 8946 KiB | 83 MiB |
+| WebP (lossless, wasm) | PNG 4000x3000 (12 MP, 32.9 MiB) | 220 ms | 218 ms | 26844 KiB | 220 MiB |
+| WebP q80 (browser encoder) | PNG 1155x866 (1 MP, 2.7 MiB) | 111 ms | 109 ms | 218 KiB | 17 MiB |
+| WebP q80 (browser encoder) | PNG 2309x1732 (4 MP, 11.0 MiB) | 424 ms | 421 ms | 852 KiB | 65 MiB |
+| WebP q80 (browser encoder) | PNG 4000x3000 (12 MP, 32.9 MiB) | 1254 ms | 1233 ms | 2502 KiB | 220 MiB |
+| AVIF q80 (speed 6) | PNG 1155x866 (1 MP, 2.7 MiB) | 3537 ms | 3524 ms | 359 KiB | 52 MiB |
+| AVIF q80 (speed 6) | PNG 2309x1732 (4 MP, 11.0 MiB) | 13856 ms | 13804 ms | 1420 KiB | 201 MiB |
+| AVIF q80 (speed 6) | PNG 4000x3000 (12 MP, 32.9 MiB) | 41051 ms | 40998 ms | 4236 KiB | 418 MiB |
+
+For AVIF, the 4 MP wasm median (13.9 s) against the native 4 MP benchmark above (7.40 s) is a
+factor of about 1.9 (different input images, one machine). Everything else was timed in wasm
+only here, so no native-to-wasm factor is claimed for it. The older indication above (about 3 s
+per megapixel, taken under Node) is superseded by this table: the AVIF rows are about 3.5 s per
+megapixel in the browser.
 
 ## Fuzzing
 
