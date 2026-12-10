@@ -130,6 +130,23 @@ The output size stays within 0.4 % of the single-thread file (rav1e splits the f
 differ slightly). Wasm heap after the 12 MP run: 554 MiB with 4 threads against 385 MiB with one, under the 1 GiB
 maximum. The package needs a cross-origin-isolated page; see `docs/threads.md`.
 
+## On-device AI (browser)
+
+Measured 2026-12-10 in Microsoft Edge 158 on the same machine as above (NVIDIA GPU, 12 logical cores), the real pinned
+models (`models.lock` in the web repository), onnxruntime-web 1.31.1, a cross-origin-isolated page, wasm with 4 threads,
+warm runs (the first run adds shader compilation, about 0.1 to 1 s once). The model run only: decoding, mask
+compositing and PNG encoding are not included here.
+
+| Job | Input to the model | WebGPU | wasm (CPU) |
+|---|---|---|---|
+| Remove background (IS-Net general use) | one 1024x1024 tensor, whatever the picture size | 210 ms | 3.0 s |
+| Upscale (realesr-general-x4v3), one interior tile | 288x288 px (a 256 px core plus 16 px padding each side) | 70 ms | 2.2 s |
+
+An upscale runs one such tile per 256x256 px of the input, so the model time is roughly 15 tiles per input megapixel:
+about 1.1 s per megapixel on WebGPU and about 34 s per megapixel on the CPU fallback (edge tiles are smaller, so a real
+picture is a little faster). A 1 MP picture at 4x (a 16 MP result, the limit) is therefore about 1 s on a GPU and half
+a minute on the CPU path, which the 300 s job limit allows.
+
 ## ZIP of many outputs (web repository, Node)
 
 Measured under Node (not in a browser), 2026-12-10, same machine, with the web repository's
