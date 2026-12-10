@@ -4,6 +4,11 @@ targets = ["wasm32-unknown-unknown", "x86_64-pc-windows-msvc", "x86_64-unknown-l
 [advisories]
 version = 2
 yanked = "deny"
+# RUSTSEC-2023-0071 (Marvin attack, `rsa`): reached only through c2pa, which uses `rsa` to VERIFY public signatures
+# in the provenance package. The timing side channel targets private-key operations (decrypt/sign), which this
+# project never performs, and no fixed release exists. Valid only while c2pa stays pinned at =0.92.5 and
+# crates/provenance only verifies: re-audit this ignore on every c2pa bump or if signing is ever added.
+ignore = [{ id = "RUSTSEC-2023-0071", reason = "verify-only use through c2pa; no private-key operations; no fix available" }]
 
 [licenses]
 version = 2
