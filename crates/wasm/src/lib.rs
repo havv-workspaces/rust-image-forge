@@ -664,6 +664,47 @@ fn rgba_len(len: u64, width: u32, height: u32, limits: &Limits) -> Result<usize,
     usize::try_from(expected).map_err(|_| ForgeError::TooLarge { bytes: expected }.code())
 }
 
+/// The edit recipe on browser pixels, exactly as the export applies it (the reference the GPU preview is checked
+/// against). `recipe` as in `Options.recipe`; the result may have other dimensions (crop, quarter turns).
+#[wasm_bindgen(js_name = applyRecipePreview, unchecked_return_type = "Prepared")]
+pub fn apply_recipe_preview(
+    #[wasm_bindgen(unchecked_param_type = "Uint8Array")] rgba: &JsValue,
+    #[wasm_bindgen(unchecked_param_type = "number")] width: &JsValue,
+    #[wasm_bindgen(unchecked_param_type = "number")] height: &JsValue,
+    #[wasm_bindgen(unchecked_param_type = "Recipe")] recipe_value: &JsValue,
+) -> Result<JsValue, JsError> {
+    let r = recipe(recipe_value).map_err(throw)?.unwrap_or_default();
+    let limits = Limits::default();
+    let src = byte_array(rgba).map_err(throw)?;
+    let (w, h) = (
+        dimension(width).map_err(throw)?,
+        dimension(height).map_err(throw)?,
+    );
+    let len = src.length();
+    rgba_len(u64::from(len), w, h, &limits).map_err(throw)?;
+    let pixels = copy_in(&src, len).map_err(throw)?;
+    let img = image_forge_core::RgbaImage::from_raw(w, h, pixels)
+        .ok_or_else(|| throw(corrupt("rgba buffer size mismatch")))?;
+    let out = image_forge_core::edit::apply_rgba8(img, &r);
+    to_js(&Prepared {
+        width: out.width(),
+        height: out.height(),
+        rgba: Bytes(out.as_raw()),
+    })
+    .map_err(throw)
+}
+
+/// The recipe's tone curve sampled at `n` (2..=65536) points as a `Float32Array`, for the GPU lookup table.
+#[wasm_bindgen(js_name = curveLut)]
+pub fn curve_lut(
+    #[wasm_bindgen(unchecked_param_type = "Recipe")] recipe_value: &JsValue,
+    #[wasm_bindgen(unchecked_param_type = "number")] n: &JsValue,
+) -> Result<Vec<f32>, JsError> {
+    let r = recipe(recipe_value).map_err(throw)?.unwrap_or_default();
+    let n = dimension(n).map_err(throw)?;
+    Ok(r.curve_lut(n as usize))
+}
+
 /// Encode pixels the browser decoded (AVIF input). `rgba` is straight-alpha RGBA8,
 /// `width * height * 4` bytes (an `ImageData.data` `Uint8ClampedArray` also works).
 #[wasm_bindgen(js_name = convertRgba)]

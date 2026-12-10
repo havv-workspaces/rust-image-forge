@@ -136,6 +136,19 @@ impl Recipe {
         }
     }
 
+    /// The tone curve sampled at `n` evenly spaced inputs in 0..=1 (encoded domain), for a GPU lookup table: the
+    /// identity ramp when the recipe has no usable curve.
+    pub fn curve_lut(&self, n: usize) -> Vec<f32> {
+        let n = n.clamp(2, 65_536);
+        let curve = clean_curve(&self.curve).map(|p| Curve::new(&p));
+        (0..n)
+            .map(|i| {
+                let x = i as f32 / (n - 1) as f32;
+                curve.as_ref().map_or(x, |c| c.eval(x))
+            })
+            .collect()
+    }
+
     /// True when applying the recipe changes nothing (after sanitising).
     pub fn is_identity(&self) -> bool {
         let s = self.sanitised();

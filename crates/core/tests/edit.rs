@@ -570,3 +570,31 @@ fn contrast_at_minus_one_is_continuous_not_a_cliff_at_black() {
         "black and near-black stay close"
     );
 }
+
+#[test]
+fn curve_lut_samples_the_same_curve_the_export_uses() {
+    let none = Recipe::default().curve_lut(5);
+    assert_eq!(none, vec![0.0, 0.25, 0.5, 0.75, 1.0]);
+    let r = Recipe {
+        curve: vec![(0.0, 0.0), (0.25, 0.5), (1.0, 1.0)],
+        ..Recipe::default()
+    };
+    let lut = r.curve_lut(1025);
+    assert_eq!(lut.len(), 1025);
+    assert!(
+        (lut[256] - 0.5).abs() < 1e-3,
+        "x = 0.25 maps to 0.5: {}",
+        lut[256]
+    );
+    assert!(lut.windows(2).all(|w| w[1] >= w[0]), "monotone");
+    // an unusable curve is the identity ramp, like in apply
+    assert_eq!(
+        Recipe {
+            curve: vec![(0.5, 0.5)],
+            ..Recipe::default()
+        }
+        .curve_lut(3),
+        vec![0.0, 0.5, 1.0]
+    );
+    assert_eq!(Recipe::default().curve_lut(0).len(), 2, "n is clamped");
+}

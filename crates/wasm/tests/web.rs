@@ -549,3 +549,29 @@ fn wild_but_valid_recipe_values_are_clamped_not_rejected() {
     let dec = image::load_from_memory(&out).unwrap();
     assert!(dec.width() >= 1 && dec.height() >= 1);
 }
+
+#[wasm_bindgen_test]
+fn preview_applies_the_recipe_like_the_export_and_exposes_the_curve() {
+    let px = rgba_of(8, 4);
+    let p = api::apply_recipe_preview(
+        px.as_ref(),
+        &8u32.into(),
+        &4u32.into(),
+        &opts(r#"{"rotate":90,"exposure":1}"#),
+    )
+    .unwrap();
+    assert_eq!(
+        (get(&p, "width").as_f64(), get(&p, "height").as_f64()),
+        (Some(4.0), Some(8.0))
+    );
+    // null recipe = identity
+    let p =
+        api::apply_recipe_preview(px.as_ref(), &8u32.into(), &4u32.into(), &JsValue::NULL).unwrap();
+    let out: Uint8Array = get(&p, "rgba").unchecked_into();
+    assert_eq!(out.to_vec(), px.to_vec());
+    let lut = api::curve_lut(&opts(r#"{"curve":[[0,0],[0.25,0.5],[1,1]]}"#), &5u32.into()).unwrap();
+    assert_eq!(lut.len(), 5);
+    assert!(lut[1] > 0.25, "shadows lifted: {lut:?}");
+    let e = api::curve_lut(&opts("5"), &5u32.into()).unwrap_err();
+    assert_eq!(message(e), "bad_options");
+}
