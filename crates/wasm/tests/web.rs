@@ -491,3 +491,61 @@ fn convert_to_target_refuses_other_targets_and_bad_budgets() {
         );
     }
 }
+
+#[wasm_bindgen_test]
+fn recipe_rotates_and_crops_in_wasm() {
+    let src = fixtures::png_of(&fixtures::gradient(40, 20));
+    let out = convert(
+        &src,
+        opts(r#"{"target":"png","recipe":{"v":1,"rotate":90}}"#),
+    )
+    .unwrap();
+    let dec = image::load_from_memory(&out).unwrap();
+    assert_eq!((dec.width(), dec.height()), (20, 40));
+    let out = convert(&src, opts(r#"{"target":"png","recipe":{"crop":{"x":4,"y":2,"w":10,"h":6},"exposure":1,"curve":[[0,0],[0.5,0.7],[1,1]]}}"#)).unwrap();
+    let dec = image::load_from_memory(&out).unwrap();
+    assert_eq!((dec.width(), dec.height()), (10, 6));
+    // null and absent recipes are plain conversions
+    assert!(convert(&src, opts(r#"{"target":"png","recipe":null}"#)).is_ok());
+}
+
+#[wasm_bindgen_test]
+fn hostile_recipes_are_bad_options() {
+    let src = fixtures::png_of(&fixtures::gradient(8, 8));
+    let many = format!("[{}]", ["[0.5,0.5]"; 17].join(","));
+    for bad in [
+        r#"{"target":"png","recipe":5}"#.to_string(),
+        r#"{"target":"png","recipe":"x"}"#.to_string(),
+        r#"{"target":"png","recipe":[]}"#.to_string(),
+        r#"{"target":"png","recipe":{"exposure":"1"}}"#.to_string(),
+        r#"{"target":"png","recipe":{"flipH":1}}"#.to_string(),
+        r#"{"target":"png","recipe":{"crop":{"x":1,"y":1,"w":1}}}"#.to_string(),
+        r#"{"target":"png","recipe":{"crop":{"x":-1,"y":1,"w":1,"h":1}}}"#.to_string(),
+        r#"{"target":"png","recipe":{"crop":{"x":4294967296,"y":1,"w":1,"h":1}}}"#.to_string(),
+        r#"{"target":"png","recipe":{"curve":{"0":[0,0],"length":1}}}"#.to_string(),
+        r#"{"target":"png","recipe":{"curve":[[0,0,0]]}}"#.to_string(),
+        r#"{"target":"png","recipe":{"curve":[["a",0]]}}"#.to_string(),
+        format!(r#"{{"target":"png","recipe":{{"curve":{many}}}}}"#),
+    ] {
+        let e = convert(&src, opts(&bad)).unwrap_err();
+        assert_eq!(message(e), "bad_options", "{bad}");
+    }
+}
+
+#[wasm_bindgen_test]
+fn wild_but_valid_recipe_values_are_clamped_not_rejected() {
+    let src = fixtures::png_of(&fixtures::gradient(8, 8));
+    // a counter-clockwise or fractional rotation is normalised (quarter turns only), not an error
+    let out = convert(
+        &src,
+        opts(r#"{"target":"png","recipe":{"rotate":-90,"v":999}}"#),
+    )
+    .unwrap();
+    let dec = image::load_from_memory(&out).unwrap();
+    assert_eq!((dec.width(), dec.height()), (8, 8));
+    let out = convert(&src, opts(r#"{"target":"png","recipe":{"rotate":90.5}}"#)).unwrap();
+    assert_eq!(image::load_from_memory(&out).unwrap().width(), 8);
+    let out = convert(&src, opts(r#"{"target":"png","recipe":{"exposure":1e30,"contrast":-1e9,"rotate":45,"crop":{"x":4294967295,"y":4294967295,"w":4294967295,"h":0}}}"#)).unwrap();
+    let dec = image::load_from_memory(&out).unwrap();
+    assert!(dec.width() >= 1 && dec.height() >= 1);
+}

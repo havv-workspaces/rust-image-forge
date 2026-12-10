@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+use image_forge_core::edit::{MAX_CURVE_POINTS, Recipe, Rect};
 use image_forge_core::{ForgeError, Format, Limits, Options};
 use js_sys::{Array, ArrayBuffer, JsString, Object, Reflect, Uint8Array, Uint8ClampedArray};
 use serde::{Serialize, Serializer};
@@ -26,6 +27,28 @@ export interface Options {
   background?: [number, number, number];
   /** Raster width for SVG input (default 1024, clamped to 1..=16384). */
   svgWidth?: number | null;
+  /** Non-destructive edits, applied after decoding and before resizing. */
+  recipe?: Recipe | null;
+}
+
+/** An edit recipe (see the web app's `Recipe`): geometry in source pixels, tone values clamped to their ranges. */
+export interface Recipe {
+  v?: number;
+  crop?: { x: number; y: number; w: number; h: number } | null;
+  /** Clockwise degrees: 0, 90, 180, 270 (anything else is 0). */
+  rotate?: number;
+  flipH?: boolean;
+  flipV?: boolean;
+  /** -3..=3 EV. */
+  exposure?: number;
+  /** -1..=1. */
+  contrast?: number;
+  /** -1..=1. */
+  saturation?: number;
+  /** -1..=1, positive is warmer. */
+  temperature?: number;
+  /** Tone curve points `[input, output]` in 0..=1, at most 16. */
+  curve?: [number, number][];
 }
 
 export interface FormatInfo {
@@ -164,7 +187,131 @@ fn options(value: &JsValue) -> Result<Options, Code> {
         set("background", &rgb)?;
     }
 
-    serde_wasm_bindgen::from_value(clean.into()).map_err(|_| BAD_OPTIONS)
+    let mut opts: Options =
+        serde_wasm_bindgen::from_value(clean.into()).map_err(|_| BAD_OPTIONS)?;
+    opts.recipe = recipe(&get("recipe")?)?;
+    Ok(opts)
+}
+
+/// A plain object (prototype `Object.prototype` or `null`), or `BAD_OPTIONS`.
+fn plain_object(value: &JsValue) -> Result<(), Code> {
+    let bad = |_| BAD_OPTIONS;
+    if !value.is_object() {
+        return Err(BAD_OPTIONS);
+    }
+    let plain = Reflect::get_prototype_of(&Object::new()).map_err(bad)?;
+    let proto = Reflect::get_prototype_of(value).map_err(bad)?;
+    if proto.is_null() || JsValue::from(proto) == JsValue::from(plain) {
+        Ok(())
+    } else {
+        Err(BAD_OPTIONS)
+    }
+}
+
+/// Read the edit recipe field by field (no serde on the caller's object, like `options`). Absent or null means no
+/// edits. Numbers must be numbers (core clamps their range), `crop` coordinates must be integers in `0..=u32::MAX`,
+/// and `curve` at most `MAX_CURVE_POINTS` pairs. Every violation is `bad_options`.
+fn recipe(value: &JsValue) -> Result<Option<Recipe>, Code> {
+    let bad = |_| BAD_OPTIONS;
+    if value.is_undefined() || value.is_null() {
+        return Ok(None);
+    }
+    plain_object(value)?;
+    let get = |obj: &JsValue, key: &str| Reflect::get(obj, &JsValue::from_str(key)).map_err(bad);
+    let number = |obj: &JsValue, key: &str| -> Result<Option<f64>, Code> {
+        let v = get(obj, key)?;
+        if v.is_undefined() || v.is_null() {
+            return Ok(None);
+        }
+        v.as_f64().map(Some).ok_or(BAD_OPTIONS)
+    };
+    let flag = |obj: &JsValue, key: &str| -> Result<bool, Code> {
+        let v = get(obj, key)?;
+        if v.is_undefined() || v.is_null() {
+            return Ok(false);
+        }
+        v.as_bool().ok_or(BAD_OPTIONS)
+    };
+    let int = |f: f64| -> Result<u32, Code> {
+        if f.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(&f) {
+            Ok(f as u32)
+        } else {
+            Err(BAD_OPTIONS)
+        }
+    };
+
+    let mut r = Recipe::default();
+    if let Some(v) = number(value, "v")? {
+        // a version this build does not know is still a number: keep the default rather than fail
+        r.v = if (0.0..=255.0).contains(&v) {
+            v as u8
+        } else {
+            r.v
+        };
+    }
+    if let Some(v) = number(value, "rotate")? {
+        // quarter turns only: -90 is 270, anything that is not a multiple of 90 degrees is no rotation
+        let turns = v.rem_euclid(360.0);
+        r.rotate = if v.is_finite() && turns % 90.0 == 0.0 {
+            turns as u16
+        } else {
+            0
+        };
+    }
+    r.flip_h = flag(value, "flipH")?;
+    r.flip_v = flag(value, "flipV")?;
+    for (key, slot) in [
+        ("exposure", &mut r.exposure),
+        ("contrast", &mut r.contrast),
+        ("saturation", &mut r.saturation),
+        ("temperature", &mut r.temperature),
+    ] {
+        if let Some(v) = number(value, key)? {
+            *slot = v as f32;
+        }
+    }
+    let crop = get(value, "crop")?;
+    if !(crop.is_undefined() || crop.is_null()) {
+        plain_object(&crop)?;
+        let side =
+            |key: &str| -> Result<u32, Code> { int(number(&crop, key)?.ok_or(BAD_OPTIONS)?) };
+        r.crop = Some(Rect {
+            x: side("x")?,
+            y: side("y")?,
+            w: side("w")?,
+            h: side("h")?,
+        });
+    }
+    let curve = get(value, "curve")?;
+    if !(curve.is_undefined() || curve.is_null()) {
+        let array_proto = Reflect::get_prototype_of(&Array::new()).map_err(bad)?;
+        let is_array = |v: &JsValue| -> Result<bool, Code> {
+            let proto = Reflect::get_prototype_of(v).map_err(bad)?;
+            Ok(v.is_object() && JsValue::from(proto) == JsValue::from(array_proto.clone()))
+        };
+        if !is_array(&curve)? {
+            return Err(BAD_OPTIONS);
+        }
+        let len = get(&curve, "length")?.as_f64().ok_or(BAD_OPTIONS)?;
+        if !(0.0..=MAX_CURVE_POINTS as f64).contains(&len) {
+            return Err(BAD_OPTIONS);
+        }
+        for i in 0..len as u32 {
+            let pair = Reflect::get(&curve, &JsValue::from(i)).map_err(bad)?;
+            if !is_array(&pair)? || get(&pair, "length")?.as_f64() != Some(2.0) {
+                return Err(BAD_OPTIONS);
+            }
+            let at = |j: u32| -> Result<f32, Code> {
+                Reflect::get(&pair, &JsValue::from(j))
+                    .map_err(bad)?
+                    .as_f64()
+                    .map(|f| f as f32)
+                    .ok_or(BAD_OPTIONS)
+            };
+            r.curve.push((at(0)?, at(1)?));
+        }
+    }
+    Ok(Some(r))
 }
 
 /// A real `Uint8Array`, or a `Uint8ClampedArray` (what `ImageData.data` is). Anything

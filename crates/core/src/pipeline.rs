@@ -322,6 +322,14 @@ fn decode_ico_bmp(d: &[u8], limits: &Limits) -> Result<RgbaImage, ForgeError> {
     RgbaImage::from_raw(w, h, out).ok_or_else(bad)
 }
 
+/// The recipe's edits (crop, rotate, flip, tone), applied before the resize box so the box judges the edited size.
+fn edit_first(img: RgbaImage, opts: &Options) -> RgbaImage {
+    match &opts.recipe {
+        Some(r) => crate::edit::apply_rgba8(img, r),
+        None => img,
+    }
+}
+
 /// Fit inside the box keeping the aspect ratio; never upscale. Integer maths in u64.
 fn fit(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
     let (mw, mh) = (max_w.max(1), max_h.max(1));
@@ -391,7 +399,7 @@ pub fn prepare(bytes: &[u8], opts: &Options, limits: &Limits) -> Result<RgbaImag
                 write: false,
             });
         }
-        Format::Svg => return resize(svg::rasterize(bytes, opts, limits)?, opts),
+        Format::Svg => return resize(edit_first(svg::rasterize(bytes, opts, limits)?, opts), opts),
         Format::Ico => decode_ico(bytes, limits)?,
         Format::Png => decode_png(bytes, Format::Png, limits)?,
         Format::Gif => decode_gif(bytes, limits)?,
@@ -404,7 +412,7 @@ pub fn prepare(bytes: &[u8], opts: &Options, limits: &Limits) -> Result<RgbaImag
         rgba = dynimg.into_rgba8(); // still Rgba8: no conversion
     }
     let rgba = color::to_srgb(rgba, decoded.icc);
-    resize(rgba, opts)
+    resize(edit_first(rgba, opts), opts)
 }
 
 /// Pixels the browser decoded (AVIF): check the limit and the buffer size, then resize.
@@ -421,7 +429,7 @@ pub fn prepare_rgba(
     if img.as_raw().len() as u64 != u64::from(width) * u64::from(height) * 4 {
         return Err(corrupt("rgba buffer size mismatch"));
     }
-    resize(img, opts)
+    resize(edit_first(img, opts), opts)
 }
 
 /// Straight-alpha RGBA -> RGB composited onto `bg`.
@@ -542,10 +550,15 @@ pub fn convert(bytes: &[u8], opts: &Options, limits: &Limits) -> Result<Vec<u8>,
     if opts.target == Format::Avif {
         let p = probe(bytes, limits)?;
         if p.format != Format::Svg {
-            // EXIF orientation may swap the sides, so take the smaller of both fits.
+            // A crop is the only edit that changes the pixel count: judge the cropped size. Rotation and flips keep
+            // it (EXIF orientation may swap the sides, so the smaller of both fits is taken below anyway).
+            let (pw, ph) = opts
+                .recipe
+                .as_ref()
+                .map_or((p.width, p.height), |r| r.cropped_size(p.width, p.height));
             let (mw, mh) = target_box(opts);
             let area = |(w, h): (u32, u32)| u64::from(w) * u64::from(h);
-            let a = area(fit(p.width, p.height, mw, mh)).min(area(fit(p.height, p.width, mw, mh)));
+            let a = area(fit(pw, ph, mw, mh)).min(area(fit(ph, pw, mw, mh)));
             if a > avif_cap {
                 return Err(ForgeError::Encode("image too large for avif"));
             }
