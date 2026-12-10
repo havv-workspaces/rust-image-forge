@@ -8,6 +8,8 @@
 
 use image::imageops;
 use image::{ImageBuffer, Pixel, Rgba, Rgba32FImage, RgbaImage};
+
+use crate::wide::Rgba16Image;
 use serde::{Deserialize, Serialize};
 
 /// A rectangle in source pixels.
@@ -375,6 +377,39 @@ pub fn apply_rgba8(img: RgbaImage, r: &Recipe) -> RgbaImage {
         ];
         colour(&mut rgb, &r, &gains, curve.as_ref());
         let enc = |v: f32| (linear_to_srgb(v) * 255.0 + 0.5) as u8;
+        *p = Rgba([enc(rgb[0]), enc(rgb[1]), enc(rgb[2]), p.0[3]]);
+    }
+    img
+}
+
+/// The same edits on 16-bit pixels: geometry exact, colour through linear light with no full-size float copy
+/// (each pixel is converted, edited and written back in place).
+pub fn apply_rgba16(img: Rgba16Image, r: &Recipe) -> Rgba16Image {
+    let r = r.sanitised();
+    if !r.has_geometry() && !r.has_colour() {
+        return img;
+    }
+    let mut img = if r.has_geometry() {
+        geometry(img, &r)
+    } else {
+        img
+    };
+    if !r.has_colour() {
+        return img;
+    }
+    let lut: Vec<f32> = (0..=65535u32)
+        .map(|i| srgb_to_linear(i as f32 / 65535.0))
+        .collect();
+    let curve = colour_ops(&r);
+    let gains = Gains::of(&r);
+    for p in img.pixels_mut() {
+        let mut rgb = [
+            lut[usize::from(p.0[0])],
+            lut[usize::from(p.0[1])],
+            lut[usize::from(p.0[2])],
+        ];
+        colour(&mut rgb, &r, &gains, curve.as_ref());
+        let enc = |v: f32| (linear_to_srgb(v) * 65535.0 + 0.5) as u16;
         *p = Rgba([enc(rgb[0]), enc(rgb[1]), enc(rgb[2]), p.0[3]]);
     }
     img

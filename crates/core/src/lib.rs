@@ -14,6 +14,7 @@ mod svg;
 mod target;
 
 pub mod edit;
+pub mod wide;
 pub use error::ForgeError;
 pub use format::Format;
 /// The pixel type of `prepare`/`encode`, so callers need no `image` dependency of their own.

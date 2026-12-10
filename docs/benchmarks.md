@@ -141,6 +141,14 @@ machine above. gzip is `gzip -9` of the `.wasm` file (what the browser downloads
 The main package shrinks by 34.8 % raw and 32.2 % gzip, so every conversion that is not AVIF loads about
 390 KB less. AVIF output now needs one more download (524 KB gzip) the first time it is used in a session.
 
+## 16-bit images (planned buffers, not a measurement)
+
+A 16-bit PNG or TIFF without an ICC profile is processed at 16 bits (`crates/core/src/wide.rs`). The code
+plans 24 bytes per pixel (decode peak, a working or resized copy, and room for the encoder output): 1000 x 1000 is
+24,000,000 bytes and a 50 MP image (the converter's limit) is 1,200,000,000 bytes. The path is refused (the ordinary 8-bit path is
+used) above 1,342,177,280 bytes (1.25 GiB), under the browser package's 2 GiB memory cap. These are the
+planned sizes from `planned_bytes`; peak memory was not measured here.
+
 ## Fuzzing
 
 The libFuzzer targets (`fuzz/`) run in CI only. A deterministic mutation smoke test

@@ -14,6 +14,7 @@
 
 use std::io::Cursor;
 
+use crate::wide::Rgba16Image;
 #[cfg(feature = "avif-encode")]
 use image::codecs::avif::AvifEncoder;
 use image::codecs::{
@@ -156,7 +157,11 @@ fn decode_generic(bytes: &[u8], format: Format, limits: &Limits) -> Result<Decod
     finish(d, format, limits)
 }
 
-fn decode_png(bytes: &[u8], format: Format, limits: &Limits) -> Result<Decoded, ForgeError> {
+fn png_decoder<'a>(
+    bytes: &'a [u8],
+    format: Format,
+    limits: &Limits,
+) -> Result<PngDecoder<Cursor<&'a [u8]>>, ForgeError> {
     let (w, _) = png_ihdr_dims(bytes).ok_or_else(|| corrupt("png data invalid"))?;
     let row = u64::from(w).saturating_mul(8);
     let mut inner = decoder_limits(limits);
@@ -166,7 +171,74 @@ fn decode_png(bytes: &[u8], format: Format, limits: &Limits) -> Result<Decoded, 
     // Image-level limits for the pixel buffer; the png crate keeps the small budget.
     d.set_limits(decoder_limits(limits))
         .map_err(|e| decode_error(e, format))?;
-    finish(d, format, limits)
+    Ok(d)
+}
+
+fn decode_png(bytes: &[u8], format: Format, limits: &Limits) -> Result<Decoded, ForgeError> {
+    finish(png_decoder(bytes, format, limits)?, format, limits)
+}
+
+fn is_wide(c: image::ColorType) -> bool {
+    use image::ColorType::{L16, La16, Rgb16, Rgba16};
+    matches!(c, L16 | La16 | Rgb16 | Rgba16)
+}
+
+/// Decode a 16-bit PNG/TIFF without an ICC profile to RGBA16, oriented. `None` means "use the 8-bit path":
+/// not a 16-bit source, an ICC profile to honour, or buffers beyond the 16-bit budget.
+fn decode_wide<D: ImageDecoder>(
+    mut d: D,
+    format: Format,
+    limits: &Limits,
+) -> Result<Option<Rgba16Image>, ForgeError> {
+    if !is_wide(d.color_type()) {
+        return Ok(None);
+    }
+    let (w, h) = d.dimensions();
+    check_pixels(w, h, limits)?;
+    if crate::wide::planned_bytes(w, h) > crate::wide::MAX_WIDE_BYTES {
+        return Ok(None);
+    }
+    if d.icc_profile().ok().flatten().is_some() {
+        return Ok(None);
+    }
+    let orientation = d.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut img = DynamicImage::from_decoder(d).map_err(|e| decode_error(e, format))?;
+    if orientation != Orientation::NoTransforms {
+        img.apply_orientation(orientation);
+    }
+    Ok(Some(img.into_rgba16()))
+}
+
+/// The 16-bit pipeline for a PNG/TIFF source: decode, edit, resize, all at 16 bits.
+fn prepare_wide(
+    bytes: &[u8],
+    opts: &Options,
+    limits: &Limits,
+    format: Format,
+) -> Result<Option<Rgba16Image>, ForgeError> {
+    let img = match format {
+        Format::Png => decode_wide(png_decoder(bytes, format, limits)?, format, limits)?,
+        Format::Tiff => {
+            let mut reader =
+                image::ImageReader::with_format(Cursor::new(bytes), image::ImageFormat::Tiff);
+            reader.limits(decoder_limits(limits));
+            let d = reader.into_decoder().map_err(|e| decode_error(e, format))?;
+            decode_wide(d, format, limits)?
+        }
+        _ => None,
+    };
+    let Some(img) = img else { return Ok(None) };
+    let img = match &opts.recipe {
+        Some(r) => crate::edit::apply_rgba16(img, r),
+        None => img,
+    };
+    let (mw, mh) = target_box(opts);
+    let (w, h) = img.dimensions();
+    let (nw, nh) = fit(w, h, mw, mh);
+    if (nw, nh) == (w, h) {
+        return Ok(Some(img));
+    }
+    resize::lanczos3_rgba16(&img, nw, nh).map(Some)
 }
 
 /// GIF: `dimensions()` (and the probe) report the logical screen, but `image` decodes a
@@ -392,6 +464,9 @@ fn check_avif_size(w: u32, h: u32, cap: u64) -> Result<(), ForgeError> {
 /// running in a browser should still interrupt very long conversions with a watchdog.
 pub fn prepare(bytes: &[u8], opts: &Options, limits: &Limits) -> Result<RgbaImage, ForgeError> {
     let p = probe(bytes, limits)?;
+    if let Some(wide) = prepare_wide(bytes, opts, limits, p.format)? {
+        return Ok(crate::wide::dither_to_rgba8(&wide));
+    }
     let decoded = match p.format {
         Format::Avif => {
             return Err(ForgeError::Unsupported {
@@ -562,6 +637,12 @@ pub fn convert(bytes: &[u8], opts: &Options, limits: &Limits) -> Result<Vec<u8>,
             if a > avif_cap {
                 return Err(ForgeError::Encode("image too large for avif"));
             }
+        }
+    }
+    if matches!(opts.target, Format::Png | Format::Tiff) {
+        let p = probe(bytes, limits)?;
+        if let Some(wide) = prepare_wide(bytes, opts, limits, p.format)? {
+            return crate::wide::encode_wide(wide, opts.target);
         }
     }
     let img = prepare(bytes, opts, limits)?;
