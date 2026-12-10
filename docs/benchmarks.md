@@ -112,6 +112,21 @@ only here, so no native-to-wasm factor is claimed for it. The older indication a
 per megapixel, taken under Node) is superseded by this table: the AVIF rows are about 3.5 s per
 megapixel in the browser.
 
+## ZIP of many outputs (web repository, Node)
+
+Measured under Node (not in a browser), 2026-12-10, same machine, with the web repository's
+`src/lib/zip.ts`: 20 inputs of 20 MiB (400 MiB in total, already in memory) packed into a ZIP.
+The figure is the extra resident set above the inputs, sampled every millisecond from a second
+thread; three runs each, in order.
+
+| Method | Extra memory at peak (3 runs) |
+|---|---|
+| `zipFiles` (builds the archive in memory, then a Blob) | 756, 373, 352 MiB |
+| `zipToFile` (streams to a file chosen by the user, one entry at a time) | 7, 6, 6 MiB |
+
+The browser numbers were not measured; the streaming writer is used only where the File System
+Access save picker exists (Chromium). Elsewhere the in-memory path with its 1.5 GiB cap is unchanged.
+
 ## Fuzzing
 
 The libFuzzer targets (`fuzz/`) run in CI only. A deterministic mutation smoke test
