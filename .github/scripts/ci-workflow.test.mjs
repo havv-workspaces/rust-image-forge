@@ -50,7 +50,7 @@ test("the wasm-bindgen version is read from exactly one Cargo.lock entry", () =>
 
 test("every job that loads the Cargo workspace checks the shared crates out first", () => {
   // `vendor/rust-shared` is a path dependency of the core crate: cargo needs it for any command, even cargo deny
-  for (const name of ["check", "advisories", "wasm", "provenance", "avif", "worker", "fuzz"]) {
+  for (const name of ["check", "advisories", "wasm", "provenance", "avif", "avif-mt", "worker", "fuzz"]) {
     assert.match(job(name), /uses: \.\/\.github\/actions\/shared-checkout/, `job ${name}`);
   }
 });
@@ -60,4 +60,21 @@ test("the fuzz workflow does too, and fuzzes the metadata target", () => {
   assert.match(fuzz, /uses: \.\/\.github\/actions\/shared-checkout/);
   assert.match(fuzz, /RUST_SHARED_DEPLOY_KEY/);
   assert.match(ci, /cargo \+nightly fuzz run meta/);
+});
+
+test("the threads package builds on the pinned nightly with the full flag set, and is tested", () => {
+  const mt = job("avif-mt");
+  // pinned by date in a file, never the floating `nightly` channel
+  assert.match(mt, /NIGHTLY="\$\(cat rust-toolchain-nightly\.txt\)"/);
+  assert.match(mt, /\[\[ "\$NIGHTLY" =~ \^nightly-\[0-9\]\{4\}-\[0-9\]\{2\}-\[0-9\]\{2\}\$ \]\]/);
+  assert.match(mt, /components: rust-src/);
+  // rust-toolchain.toml pins stable 1.100.1 and wins over the action's default: force the nightly for every later step
+  assert.match(mt, /echo "RUSTUP_TOOLCHAIN=\$NIGHTLY" >> "\$GITHUB_ENV"/);
+  // RUSTFLAGS replaces .cargo/config.toml, so simd128 is repeated next to the threading features
+  assert.match(mt, /RUSTFLAGS: -C target-feature=\+simd128,\+atomics,\+bulk-memory,\+mutable-globals/);
+  assert.match(mt, /-Z build-std=std,panic_abort/);
+  assert.match(mt, /--features threads/);
+  assert.match(mt, /node --test crates\/wasm-avif\/tests\/glue-mt\.test\.mjs/);
+  assert.match(mt, /name: release-avif-mt/);
+  assert.match(mt, /image-forge-avif-mt-v/);
 });

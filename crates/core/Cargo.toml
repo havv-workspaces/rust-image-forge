@@ -14,6 +14,8 @@ crate-type = ["rlib"]
 # `image-forge-avif` package carries the encoder, loaded only when someone converts to AVIF.
 default = ["avif-encode"]
 avif-encode = ["image/avif"]
+# rav1e frame/tile threads through rayon: only the `image-forge-avif` threads build (nightly, atomics) enables it.
+threads = ["image/rayon"]
 
 [dependencies]
 thiserror = "2"

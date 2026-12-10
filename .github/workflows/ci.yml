@@ -330,6 +330,96 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
+  # The same AVIF encoder built for threads (a fifth release asset): rav1e spreads one encode over a rayon pool
+  # of Web Workers sharing one wasm memory. It needs the nightly toolchain pinned by date in
+  # rust-toolchain-nightly.txt, `-Z build-std` with atomics, and a cross-origin-isolated page, so the web app
+  # uses it only when the page is isolated and has more than two cores; everything else gets the package above.
+  # It is a release gate like every other job here (`publish` needs all of ci.yml): when the nightly or the
+  # thread-pool crate breaks, the release waits until the pin in rust-toolchain-nightly.txt is fixed.
+  avif-mt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/shared-checkout
+        with:
+          ssh-key: ${{ secrets.RUST_SHARED_DEPLOY_KEY }}
+      - name: Read the pinned nightly
+        id: nightly
+        run: |
+          set -euo pipefail
+          NIGHTLY="$(cat rust-toolchain-nightly.txt)"
+          [[ "$NIGHTLY" =~ ^nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || { echo "rust-toolchain-nightly.txt must hold nightly-YYYY-MM-DD" >&2; exit 1; }
+          echo "toolchain=$NIGHTLY" >> "$GITHUB_OUTPUT"
+          # rust-toolchain.toml pins stable 1.100.1 and rustup prefers it to the installed default: this wins
+          # over the file for every later step (install, wasm-pack, cargo).
+          echo "RUSTUP_TOOLCHAIN=$NIGHTLY" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (no version tags; toolchain is set by input)
+        with:
+          toolchain: ${{ steps.nightly.outputs.toolchain }}
+          targets: wasm32-unknown-unknown
+          components: rust-src
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
+          save-if: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - name: Install wasm-pack
+        run: cargo install --locked wasm-pack --version "$WASM_PACK_VERSION"
+      # wasm-pack is told not to download anything (--mode no-install below): wasm-bindgen is the CLI that
+      # matches the wasm-bindgen crate in Cargo.lock (built from the crates.io source), wasm-opt is the pinned
+      # binaryen release checked against its SHA-256.
+      - name: Install pinned wasm-bindgen and wasm-opt
+        run: |
+          set -euo pipefail
+          wbg="$(sed -n '/^name = "wasm-bindgen"$/{n;s/^version = "\(.*\)"$/\1/p;q}' Cargo.lock)"
+          # the CLI must match the wasm-bindgen crate: refuse to guess when the lockfile holds several
+          [ "$(grep -c '^name = "wasm-bindgen"$' Cargo.lock)" = 1 ] || { echo "Cargo.lock has more than one wasm-bindgen entry" >&2; exit 1; }
+          [[ "$wbg" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "cannot read the wasm-bindgen version from Cargo.lock" >&2; exit 1; }
+          cargo install --locked wasm-bindgen-cli --version "$wbg"
+          archive="$RUNNER_TEMP/binaryen.tar.gz"
+          curl -fsSL -o "$archive" "https://github.com/WebAssembly/binaryen/releases/download/${BINARYEN_VERSION}/binaryen-${BINARYEN_VERSION}-x86_64-linux.tar.gz"
+          echo "${BINARYEN_SHA256}  ${archive}" | sha256sum --check
+          mkdir -p "$RUNNER_TEMP/binaryen"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/binaryen" --strip-components=1
+          echo "$RUNNER_TEMP/binaryen/bin" >> "$GITHUB_PATH"
+          wasm-bindgen --version
+          "$RUNNER_TEMP/binaryen/bin/wasm-opt" --version
+      # RUSTFLAGS replaces .cargo/config.toml, so simd128 is repeated next to the threading features.
+      - name: Build the threads package
+        env:
+          RUSTFLAGS: -C target-feature=+simd128,+atomics,+bulk-memory,+mutable-globals
+        run: wasm-pack build crates/wasm-avif --target web --release --mode no-install --out-dir pkg-mt --out-name image_forge_avif_mt -- --features threads -Z build-std=std,panic_abort
+      # Asserts a shared 1 GiB memory, SIMD, atomics and the thread-pool export (the pool itself needs a browser:
+      # the web repo's e2e starts it).
+      - name: JS package tests
+        run: node --test crates/wasm-avif/tests/glue-mt.test.mjs
+      # No third-party JavaScript has run in this job, so the package is final here.
+      - name: Pack the release asset
+        run: |
+          set -euo pipefail
+          version="$(node .github/scripts/version.mjs)"
+          mkdir -p dist
+          cp LICENSE crates/wasm-avif/pkg-mt/LICENSE
+          files="$(cd crates/wasm-avif/pkg-mt && ls -A | grep -v '^\.gitignore$')"
+          # shellcheck disable=SC2086
+          tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
+            -C crates/wasm-avif/pkg-mt -cf - $files | gzip -n -9 > "dist/image-forge-avif-mt-v${version}.tgz"
+          (cd dist && sha256sum "image-forge-avif-mt-v${version}.tgz" > "image-forge-avif-mt-v${version}.tgz.sha256" && cat ./*.sha256)
+          ls -l dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-avif-mt
+          path: |
+            dist/image-forge-avif-mt-v*.tgz
+            dist/image-forge-avif-mt-v*.tgz.sha256
+          if-no-files-found: error
+          retention-days: 3
+
   worker:
     runs-on: ubuntu-latest
     timeout-minutes: 60
