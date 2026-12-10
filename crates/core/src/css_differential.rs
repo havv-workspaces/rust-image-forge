@@ -1,5 +1,5 @@
 //! Differential property test: for every style sheet the strict parser accepts, what
-//! simplecss 0.2.2 (the version usvg 0.45.1 uses) actually builds stays within the
+//! simplecss 0.2.2 (the version usvg 0.49.0 uses) actually builds stays within the
 //! bounds `scan` computed. Sheets are generated deterministically (xorshift) from valid
 //! rules plus the hostile constructs of the round-3 re-review.
 

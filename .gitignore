@@ -12,3 +12,4 @@ CLAUDE.md
 .gitnexus/
 .superpowers/
 crates/worker/build/
+vendor/

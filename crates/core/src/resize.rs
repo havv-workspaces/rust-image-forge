@@ -15,6 +15,8 @@
 
 use image::RgbaImage;
 
+use crate::wide::Rgba16Image;
+
 use crate::ForgeError;
 use crate::probe::corrupt;
 
@@ -95,11 +97,64 @@ impl Axis {
     }
 }
 
+/// A channel type the resizer works on: 8 or 16 bits.
+trait Sample: Copy {
+    const ZERO: Self;
+    const MAX: f32;
+    fn to_f32(self) -> f32;
+    /// `v` is already rounded and clamped to `0..=MAX`.
+    fn from_f32(v: f32) -> Self;
+}
+
+impl Sample for u8 {
+    const ZERO: Self = 0;
+    const MAX: f32 = 255.0;
+    fn to_f32(self) -> f32 {
+        f32::from(self)
+    }
+    fn from_f32(v: f32) -> Self {
+        v as u8
+    }
+}
+
+impl Sample for u16 {
+    const ZERO: Self = 0;
+    const MAX: f32 = 65535.0;
+    fn to_f32(self) -> f32 {
+        f32::from(self)
+    }
+    fn from_f32(v: f32) -> Self {
+        v as u16
+    }
+}
+
 /// Lanczos3 resize of straight-alpha RGBA8 to `nw` x `nh` (callers never upscale).
 pub(crate) fn lanczos3_rgba(src: &RgbaImage, nw: u32, nh: u32) -> Result<RgbaImage, ForgeError> {
     let (sw, sh) = src.dimensions();
+    let out = resample(src.as_raw(), sw, sh, nw, nh)?;
+    RgbaImage::from_raw(nw, nh, out).ok_or_else(|| corrupt("image buffer invalid"))
+}
+
+/// The same for straight-alpha RGBA16 (premultiplied while resampling, memory O(row) like the 8-bit one).
+pub(crate) fn lanczos3_rgba16(
+    src: &Rgba16Image,
+    nw: u32,
+    nh: u32,
+) -> Result<Rgba16Image, ForgeError> {
+    let (sw, sh) = src.dimensions();
+    let out = resample(src.as_raw(), sw, sh, nw, nh)?;
+    Rgba16Image::from_raw(nw, nh, out).ok_or_else(|| corrupt("image buffer invalid"))
+}
+
+fn resample<S: Sample>(
+    src_raw: &[S],
+    sw: u32,
+    sh: u32,
+    nw: u32,
+    nh: u32,
+) -> Result<Vec<S>, ForgeError> {
     if (nw, nh) == (sw, sh) {
-        return Ok(src.clone());
+        return Ok(src_raw.to_vec());
     }
     if nw == 0 || nh == 0 || sw == 0 || sh == 0 {
         return Err(corrupt("image has a zero dimension"));
@@ -111,7 +166,7 @@ pub(crate) fn lanczos3_rgba(src: &RgbaImage, nw: u32, nh: u32) -> Result<RgbaIma
     let src_row_len = sw_us.checked_mul(4).ok_or_else(too_big)?;
     let dst_row_len = dw.checked_mul(4).ok_or_else(too_big)?;
     let dst_len = dst_row_len.checked_mul(nh as usize).ok_or_else(too_big)?;
-    let mut out = vec![0u8; dst_len];
+    let mut out = vec![S::ZERO; dst_len];
 
     let kernel = Kernel::new();
     let hx = Axis::new(sw, nw);
@@ -130,7 +185,6 @@ pub(crate) fn lanczos3_rgba(src: &RgbaImage, nw: u32, nh: u32) -> Result<RgbaIma
 
     let mut first_open = 0usize; // first destination row not yet finished
     let mut next_start = 0usize; // first destination row whose accumulation has not started
-    let src_raw = src.as_raw();
     for r in 0..sh as usize {
         // premultiply source row r
         let row = r
@@ -143,12 +197,12 @@ pub(crate) fn lanczos3_rgba(src: &RgbaImage, nw: u32, nh: u32) -> Result<RgbaIma
             .iter_mut()
             .zip(row.as_chunks::<4>().0)
         {
-            let a = f32::from(s[3]) / 255.0;
+            let a = s[3].to_f32() / S::MAX;
             *p = [
-                f32::from(s[0]) * a,
-                f32::from(s[1]) * a,
-                f32::from(s[2]) * a,
-                f32::from(s[3]),
+                s[0].to_f32() * a,
+                s[1].to_f32() * a,
+                s[2].to_f32() * a,
+                s[3].to_f32(),
             ];
         }
         // horizontal pass into hrow
@@ -230,17 +284,17 @@ pub(crate) fn lanczos3_rgba(src: &RgbaImage, nw: u32, nh: u32) -> Result<RgbaIma
                 .iter_mut()
                 .zip(a.as_chunks::<4>().0)
             {
-                let alpha = (s[3] * norm).clamp(0.0, 255.0);
+                let alpha = (s[3] * norm).clamp(0.0, S::MAX);
                 *d = if alpha < 0.5 {
-                    [0, 0, 0, 0]
+                    [S::ZERO; 4]
                 } else {
-                    let k = 255.0 / alpha;
-                    let c = |v: f32| (v * norm * k).round().clamp(0.0, 255.0) as u8;
-                    [c(s[0]), c(s[1]), c(s[2]), alpha.round() as u8]
+                    let k = S::MAX / alpha;
+                    let c = |v: f32| S::from_f32((v * norm * k).round().clamp(0.0, S::MAX));
+                    [c(s[0]), c(s[1]), c(s[2]), S::from_f32(alpha.round())]
                 };
             }
             first_open += 1;
         }
     }
-    RgbaImage::from_raw(nw, nh, out).ok_or_else(|| corrupt("image buffer invalid"))
+    Ok(out)
 }

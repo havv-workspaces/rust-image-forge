@@ -2,10 +2,10 @@
 
 use serde::{Deserialize, Deserializer, de::Error as _};
 
-use crate::Format;
+use crate::{Format, edit::Recipe};
 
 /// What to produce. Every field has a default, so `{}` is a valid PNG request.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Options {
     pub target: Format,
@@ -17,6 +17,8 @@ pub struct Options {
     pub background: [u8; 3],
     /// Raster width for SVG input (default 1024, clamped to 1..=16384).
     pub svg_width: Option<u32>,
+    /// Non-destructive edits, applied after decoding and before resizing.
+    pub recipe: Option<Recipe>,
 }
 
 impl Default for Options {
@@ -28,6 +30,7 @@ impl Default for Options {
             max_height: None,
             background: [255, 255, 255],
             svg_width: None,
+            recipe: None,
         }
     }
 }

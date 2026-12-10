@@ -3,7 +3,8 @@ name: ci
 # Checks on every push to dev and on pull requests; also called by release.yml (workflow_call)
 # so a release runs exactly the same checks and publishes exactly the artifacts built here.
 #
-# Security posture: read-only token, no secrets, no pull_request_target, every third-party
+# Security posture: read-only token, one read-only deploy key (RUST_SHARED_DEPLOY_KEY, private shared
+# crates; fork PRs get no secrets), no pull_request_target, every third-party
 # action pinned by commit SHA (Dependabot keeps the pins current), tool versions pinned.
 # Nothing here logs in to Cloudflare or deploys: wrangler only runs with --local.
 on:
@@ -11,6 +12,9 @@ on:
     branches: [dev]
   pull_request:
   workflow_call:
+    secrets:
+      RUST_SHARED_DEPLOY_KEY:
+        required: false
 
 permissions:
   contents: read
@@ -29,6 +33,11 @@ env:
   CARGO_INCREMENTAL: "0"
   # Every `cargo install` below uses --locked with an exact version.
   WASM_PACK_VERSION: "0.15.1"
+  # wasm-opt comes from this binaryen release (the one wasm-pack used so far), never from wasm-pack's own
+  # unchecked download; the archive is verified against this hash. Verified against the published .sha256 file and
+  # the GitHub release API digest; bump both lines together.
+  BINARYEN_VERSION: "version_130"
+  BINARYEN_SHA256: "0a18362361ad05465118cd8eeb72edaeec89de6894bc283576ef4e07aa3babcc"
   WORKER_BUILD_VERSION: "0.9.0"
   CARGO_DENY_VERSION: "0.22.3"
   CARGO_FUZZ_VERSION: "0.13.2"
@@ -44,6 +53,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # Private shared crates at the commit pinned in shared.lock (read-only deploy key). The core crate depends on
+      # them by path, so every job that loads the Cargo workspace needs this step.
+      - uses: ./.github/actions/shared-checkout
+        with:
+          ssh-key: ${{ secrets.RUST_SHARED_DEPLOY_KEY }}
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (no version tags; toolchain is set by input)
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
@@ -57,6 +71,12 @@ jobs:
           node-version: "22"
       - name: Install cargo-deny
         run: cargo install --locked cargo-deny --version "$CARGO_DENY_VERSION"
+      - name: Shared pin and link scripts
+        run: |
+          node --test scripts/link-shared.test.mjs
+          node scripts/link-shared.mjs --name rust-shared --target ../../shared --strict
+      - name: Workflow guards
+        run: node --test .github/scripts/release-workflow.test.mjs .github/scripts/fuzz-workflow.test.mjs .github/scripts/ci-workflow.test.mjs
       - name: Version script
         run: |
           node --test .github/scripts/version.test.mjs
@@ -64,7 +84,33 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
-      - run: cargo deny check
+      # The browser's main package is built without the AVIF encoder: that configuration is tested on its own.
+      - run: cargo test -p image-forge-core --no-default-features --test avif_feature
+      - run: cargo deny check licenses bans sources
+
+  # Security advisories and yanked crates are reported on every run but never fail it: a new advisory
+  # against a dependency must not block unrelated work (it shows as a failed job with a warning).
+  advisories:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/shared-checkout
+        with:
+          ssh-key: ${{ secrets.RUST_SHARED_DEPLOY_KEY }}
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (no version tags; toolchain is set by input)
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
+          save-if: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
+      - name: Install cargo-deny
+        run: cargo install --locked cargo-deny --version "$CARGO_DENY_VERSION"
+      - run: cargo deny check advisories
 
   wasm:
     runs-on: ubuntu-latest
@@ -73,6 +119,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/shared-checkout
+        with:
+          ssh-key: ${{ secrets.RUST_SHARED_DEPLOY_KEY }}
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (no version tags; toolchain is set by input)
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
@@ -86,11 +135,30 @@ jobs:
           node-version: "22"
       - name: Install wasm-pack
         run: cargo install --locked wasm-pack --version "$WASM_PACK_VERSION"
+      # wasm-pack is told not to download anything (--mode no-install below): wasm-bindgen is the CLI that
+      # matches the wasm-bindgen crate in Cargo.lock (built from the crates.io source), wasm-opt is the pinned
+      # binaryen release checked against its SHA-256.
+      - name: Install pinned wasm-bindgen and wasm-opt
+        run: |
+          set -euo pipefail
+          wbg="$(sed -n '/^name = "wasm-bindgen"$/{n;s/^version = "\(.*\)"$/\1/p;q}' Cargo.lock)"
+          # the CLI must match the wasm-bindgen crate: refuse to guess when the lockfile holds several
+          [ "$(grep -c '^name = "wasm-bindgen"$' Cargo.lock)" = 1 ] || { echo "Cargo.lock has more than one wasm-bindgen entry" >&2; exit 1; }
+          [[ "$wbg" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "cannot read the wasm-bindgen version from Cargo.lock" >&2; exit 1; }
+          cargo install --locked wasm-bindgen-cli --version "$wbg"
+          archive="$RUNNER_TEMP/binaryen.tar.gz"
+          curl -fsSL -o "$archive" "https://github.com/WebAssembly/binaryen/releases/download/${BINARYEN_VERSION}/binaryen-${BINARYEN_VERSION}-x86_64-linux.tar.gz"
+          echo "${BINARYEN_SHA256}  ${archive}" | sha256sum --check
+          mkdir -p "$RUNNER_TEMP/binaryen"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/binaryen" --strip-components=1
+          echo "$RUNNER_TEMP/binaryen/bin" >> "$GITHUB_PATH"
+          wasm-bindgen --version
+          "$RUNNER_TEMP/binaryen/bin/wasm-opt" --version
       # Do not set RUSTFLAGS here: it would replace the simd128 flag from .cargo/config.toml.
       - name: Build the browser package
-        run: wasm-pack build crates/wasm --target web --release
+        run: wasm-pack build crates/wasm --target web --release --mode no-install
       - name: wasm-pack tests (Node)
-        run: wasm-pack test --node --release crates/wasm
+        run: wasm-pack test --node --release --mode no-install crates/wasm
       # Also asserts the module's memory maximum is 32768 pages (2 GiB) and that it uses SIMD.
       - name: JS package tests
         run: node --test crates/wasm/tests/glue.test.mjs
@@ -118,6 +186,150 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
+  # Content Credentials verification as its own package: about 2 MB of gzip that conversion never loads. The
+  # browser fetches it only when the inspector opens (a third release asset).
+  provenance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/shared-checkout
+        with:
+          ssh-key: ${{ secrets.RUST_SHARED_DEPLOY_KEY }}
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (no version tags; toolchain is set by input)
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
+          save-if: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - name: Install wasm-pack
+        run: cargo install --locked wasm-pack --version "$WASM_PACK_VERSION"
+      # wasm-pack is told not to download anything (--mode no-install below): wasm-bindgen is the CLI that
+      # matches the wasm-bindgen crate in Cargo.lock (built from the crates.io source), wasm-opt is the pinned
+      # binaryen release checked against its SHA-256.
+      - name: Install pinned wasm-bindgen and wasm-opt
+        run: |
+          set -euo pipefail
+          wbg="$(sed -n '/^name = "wasm-bindgen"$/{n;s/^version = "\(.*\)"$/\1/p;q}' Cargo.lock)"
+          # the CLI must match the wasm-bindgen crate: refuse to guess when the lockfile holds several
+          [ "$(grep -c '^name = "wasm-bindgen"$' Cargo.lock)" = 1 ] || { echo "Cargo.lock has more than one wasm-bindgen entry" >&2; exit 1; }
+          [[ "$wbg" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "cannot read the wasm-bindgen version from Cargo.lock" >&2; exit 1; }
+          cargo install --locked wasm-bindgen-cli --version "$wbg"
+          archive="$RUNNER_TEMP/binaryen.tar.gz"
+          curl -fsSL -o "$archive" "https://github.com/WebAssembly/binaryen/releases/download/${BINARYEN_VERSION}/binaryen-${BINARYEN_VERSION}-x86_64-linux.tar.gz"
+          echo "${BINARYEN_SHA256}  ${archive}" | sha256sum --check
+          mkdir -p "$RUNNER_TEMP/binaryen"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/binaryen" --strip-components=1
+          echo "$RUNNER_TEMP/binaryen/bin" >> "$GITHUB_PATH"
+          wasm-bindgen --version
+          "$RUNNER_TEMP/binaryen/bin/wasm-opt" --version
+      # Do not set RUSTFLAGS here: it would replace the simd128 flag from .cargo/config.toml.
+      - name: Build the browser package
+        run: wasm-pack build crates/provenance --target web --release --mode no-install
+      # Also asserts the module's memory maximum is 16384 pages (1 GiB) and that it uses SIMD.
+      - name: JS package tests
+        run: node --test crates/provenance/tests/glue.test.mjs
+      # No third-party JavaScript has run in this job, so the package is final here.
+      - name: Pack the release asset
+        run: |
+          set -euo pipefail
+          version="$(node .github/scripts/version.mjs)"
+          mkdir -p dist
+          cp LICENSE crates/provenance/pkg/LICENSE
+          files="$(cd crates/provenance/pkg && ls -A | grep -v '^\.gitignore$')"
+          # shellcheck disable=SC2086
+          tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
+            -C crates/provenance/pkg -cf - $files | gzip -n -9 > "dist/image-forge-provenance-v${version}.tgz"
+          (cd dist && sha256sum "image-forge-provenance-v${version}.tgz" > "image-forge-provenance-v${version}.tgz.sha256" && cat ./*.sha256)
+          ls -l dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-provenance
+          path: |
+            dist/image-forge-provenance-v*.tgz
+            dist/image-forge-provenance-v*.tgz.sha256
+          if-no-files-found: error
+          retention-days: 3
+
+  # The AVIF encoder (rav1e) as its own package: the main browser package is built without it (about a third
+  # smaller) and the web app fetches this one only when someone converts to AVIF (a fourth release asset).
+  avif:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/shared-checkout
+        with:
+          ssh-key: ${{ secrets.RUST_SHARED_DEPLOY_KEY }}
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (no version tags; toolchain is set by input)
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
+          save-if: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - name: Install wasm-pack
+        run: cargo install --locked wasm-pack --version "$WASM_PACK_VERSION"
+      # wasm-pack is told not to download anything (--mode no-install below): wasm-bindgen is the CLI that
+      # matches the wasm-bindgen crate in Cargo.lock (built from the crates.io source), wasm-opt is the pinned
+      # binaryen release checked against its SHA-256.
+      - name: Install pinned wasm-bindgen and wasm-opt
+        run: |
+          set -euo pipefail
+          wbg="$(sed -n '/^name = "wasm-bindgen"$/{n;s/^version = "\(.*\)"$/\1/p;q}' Cargo.lock)"
+          # the CLI must match the wasm-bindgen crate: refuse to guess when the lockfile holds several
+          [ "$(grep -c '^name = "wasm-bindgen"$' Cargo.lock)" = 1 ] || { echo "Cargo.lock has more than one wasm-bindgen entry" >&2; exit 1; }
+          [[ "$wbg" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "cannot read the wasm-bindgen version from Cargo.lock" >&2; exit 1; }
+          cargo install --locked wasm-bindgen-cli --version "$wbg"
+          archive="$RUNNER_TEMP/binaryen.tar.gz"
+          curl -fsSL -o "$archive" "https://github.com/WebAssembly/binaryen/releases/download/${BINARYEN_VERSION}/binaryen-${BINARYEN_VERSION}-x86_64-linux.tar.gz"
+          echo "${BINARYEN_SHA256}  ${archive}" | sha256sum --check
+          mkdir -p "$RUNNER_TEMP/binaryen"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/binaryen" --strip-components=1
+          echo "$RUNNER_TEMP/binaryen/bin" >> "$GITHUB_PATH"
+          wasm-bindgen --version
+          "$RUNNER_TEMP/binaryen/bin/wasm-opt" --version
+      # Do not set RUSTFLAGS here: it would replace the simd128 flag from .cargo/config.toml.
+      - name: Build the browser package
+        run: wasm-pack build crates/wasm-avif --target web --release --mode no-install
+      # Also asserts the module's memory maximum is 16384 pages (1 GiB) and that it uses SIMD.
+      - name: JS package tests
+        run: node --test crates/wasm-avif/tests/glue.test.mjs
+      # No third-party JavaScript has run in this job, so the package is final here.
+      - name: Pack the release asset
+        run: |
+          set -euo pipefail
+          version="$(node .github/scripts/version.mjs)"
+          mkdir -p dist
+          cp LICENSE crates/wasm-avif/pkg/LICENSE
+          files="$(cd crates/wasm-avif/pkg && ls -A | grep -v '^\.gitignore$')"
+          # shellcheck disable=SC2086
+          tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
+            -C crates/wasm-avif/pkg -cf - $files | gzip -n -9 > "dist/image-forge-avif-v${version}.tgz"
+          (cd dist && sha256sum "image-forge-avif-v${version}.tgz" > "image-forge-avif-v${version}.tgz.sha256" && cat ./*.sha256)
+          ls -l dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-avif
+          path: |
+            dist/image-forge-avif-v*.tgz
+            dist/image-forge-avif-v*.tgz.sha256
+          if-no-files-found: error
+          retention-days: 3
+
   worker:
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -125,6 +337,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/shared-checkout
+        with:
+          ssh-key: ${{ secrets.RUST_SHARED_DEPLOY_KEY }}
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (no version tags; toolchain is set by input)
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
@@ -209,6 +424,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/shared-checkout
+        with:
+          ssh-key: ${{ secrets.RUST_SHARED_DEPLOY_KEY }}
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (no version tags; toolchain is set by input)
         with:
           # Floating nightly on purpose (libFuzzer needs it); the fuzz job is not a release gate.
@@ -227,6 +445,9 @@ jobs:
       - name: Fuzz convert
         if: ${{ !cancelled() }}
         run: cargo +nightly fuzz run convert -- -max_total_time=60
+      - name: Fuzz meta
+        if: ${{ !cancelled() }}
+        run: cargo +nightly fuzz run meta -- -max_total_time=60
       - name: Fuzz stats_parse_events
         if: ${{ !cancelled() }}
         run: cargo +nightly fuzz run stats_parse_events -- -max_total_time=60

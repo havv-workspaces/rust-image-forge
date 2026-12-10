@@ -1,0 +1,79 @@
+name: fuzz
+
+# Longer coverage-guided fuzzing than the 60 s smoke runs in ci.yml: every target for 5 minutes, weekly (Monday
+# 04:23 UTC, default branch only, like every scheduled workflow) and on demand from any branch. Not a release gate.
+# The nightly toolchain is pinned to a dated build in rust-toolchain-nightly.txt (libFuzzer needs a nightly);
+# bump that file by hand together with cargo-fuzz.
+on:
+  schedule:
+    - cron: "23 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_FUZZ_VERSION: "0.13.2"
+  FUZZ_SECONDS: "300"
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [probe, convert, stats_parse_events, meta]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/shared-checkout
+        with:
+          ssh-key: ${{ secrets.RUST_SHARED_DEPLOY_KEY }}
+      - name: Read the pinned nightly
+        id: nightly
+        run: |
+          set -euo pipefail
+          v="$(tr -d '[:space:]' < rust-toolchain-nightly.txt)"
+          [[ "$v" =~ ^nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || { echo "rust-toolchain-nightly.txt must be nightly-YYYY-MM-DD" >&2; exit 1; }
+          echo "toolchain=$v" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (no version tags; toolchain is set by input)
+        with:
+          toolchain: ${{ steps.nightly.outputs.toolchain }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: fuzz
+          cache-bin: true
+          # one leg saves the shared build cache; the legs would otherwise race for the same key
+          save-if: ${{ matrix.target == 'probe' }}
+      - name: Install cargo-fuzz
+        # The repo's rust-toolchain.toml pins stable; cargo-fuzz must be built by the nightly that runs it.
+        run: cargo +${{ steps.nightly.outputs.toolchain }} install --locked cargo-fuzz --version "$CARGO_FUZZ_VERSION"
+      # Coverage found by earlier runs: restore the newest corpus of this target, save a fresh one after a green run.
+      - name: Restore the fuzz corpus
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ steps.nightly.outputs.toolchain }}-${{ github.run_id }}
+          restore-keys: |
+            fuzz-corpus-${{ matrix.target }}-${{ steps.nightly.outputs.toolchain }}-
+            fuzz-corpus-${{ matrix.target }}-
+      - name: Generate seed corpora
+        run: cargo +${{ steps.nightly.outputs.toolchain }} run --manifest-path fuzz/Cargo.toml --bin seed
+      - name: Fuzz ${{ matrix.target }}
+        run: cargo +${{ steps.nightly.outputs.toolchain }} fuzz run ${{ matrix.target }} -- -max_total_time=${FUZZ_SECONDS}
+      - name: Upload crash inputs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-crashes-${{ matrix.target }}
+          path: fuzz/artifacts/
+          if-no-files-found: ignore
+          retention-days: 14

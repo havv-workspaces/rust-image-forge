@@ -1,0 +1,23 @@
+[package]
+name = "image-forge-avif"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+# AVIF encoder (rav1e) for the browser, loaded only when someone converts to AVIF: the main package is built
+# without it and is about a third smaller (see docs/benchmarks.md).
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+image-forge-core = { path = "../core" }
+
+# JS boundary (src/wasm.rs): only the browser build needs these.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3"
+wasm-bindgen = "0.2.130"
+
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = ["-O3"]

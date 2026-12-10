@@ -14,10 +14,13 @@
 
 use std::io::Cursor;
 
+use crate::wide::Rgba16Image;
+#[cfg(feature = "avif-encode")]
+use image::codecs::avif::AvifEncoder;
 use image::codecs::{
-    avif::AvifEncoder, bmp::BmpEncoder, gif::GifEncoder, ico::IcoEncoder, jpeg::JpegEncoder,
-    png::PngDecoder, png::PngEncoder, pnm::PnmEncoder, qoi::QoiEncoder, tga::TgaEncoder,
-    tiff::TiffEncoder, webp::WebPEncoder,
+    bmp::BmpEncoder, gif::GifEncoder, ico::IcoEncoder, jpeg::JpegEncoder, png::PngDecoder,
+    png::PngEncoder, pnm::PnmEncoder, qoi::QoiEncoder, tga::TgaEncoder, tiff::TiffEncoder,
+    webp::WebPEncoder,
 };
 use image::metadata::Orientation;
 use image::{DynamicImage, ExtendedColorType, ImageDecoder, ImageEncoder, ImageError, RgbaImage};
@@ -30,6 +33,7 @@ use crate::{ForgeError, Format, Limits, Options, color, probe, resize, svg};
 const PNG_META_BUDGET: u64 = 8 << 20;
 /// ICO targets are at most 256x256 (format limit).
 const ICO_MAX_SIDE: u32 = 256;
+#[cfg(feature = "avif-encode")]
 const AVIF_SPEED: u8 = 6;
 const GIF_SPEED: i32 = 10;
 /// AVIF output is refused above this many pixels (and above `Limits::max_pixels`).
@@ -153,7 +157,11 @@ fn decode_generic(bytes: &[u8], format: Format, limits: &Limits) -> Result<Decod
     finish(d, format, limits)
 }
 
-fn decode_png(bytes: &[u8], format: Format, limits: &Limits) -> Result<Decoded, ForgeError> {
+fn png_decoder<'a>(
+    bytes: &'a [u8],
+    format: Format,
+    limits: &Limits,
+) -> Result<PngDecoder<Cursor<&'a [u8]>>, ForgeError> {
     let (w, _) = png_ihdr_dims(bytes).ok_or_else(|| corrupt("png data invalid"))?;
     let row = u64::from(w).saturating_mul(8);
     let mut inner = decoder_limits(limits);
@@ -163,7 +171,74 @@ fn decode_png(bytes: &[u8], format: Format, limits: &Limits) -> Result<Decoded, 
     // Image-level limits for the pixel buffer; the png crate keeps the small budget.
     d.set_limits(decoder_limits(limits))
         .map_err(|e| decode_error(e, format))?;
-    finish(d, format, limits)
+    Ok(d)
+}
+
+fn decode_png(bytes: &[u8], format: Format, limits: &Limits) -> Result<Decoded, ForgeError> {
+    finish(png_decoder(bytes, format, limits)?, format, limits)
+}
+
+fn is_wide(c: image::ColorType) -> bool {
+    use image::ColorType::{L16, La16, Rgb16, Rgba16};
+    matches!(c, L16 | La16 | Rgb16 | Rgba16)
+}
+
+/// Decode a 16-bit PNG/TIFF without an ICC profile to RGBA16, oriented. `None` means "use the 8-bit path":
+/// not a 16-bit source, an ICC profile to honour, or buffers beyond the 16-bit budget.
+fn decode_wide<D: ImageDecoder>(
+    mut d: D,
+    format: Format,
+    limits: &Limits,
+) -> Result<Option<Rgba16Image>, ForgeError> {
+    if !is_wide(d.color_type()) {
+        return Ok(None);
+    }
+    let (w, h) = d.dimensions();
+    check_pixels(w, h, limits)?;
+    if crate::wide::planned_bytes(w, h) > crate::wide::MAX_WIDE_BYTES {
+        return Ok(None);
+    }
+    if d.icc_profile().ok().flatten().is_some() {
+        return Ok(None);
+    }
+    let orientation = d.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut img = DynamicImage::from_decoder(d).map_err(|e| decode_error(e, format))?;
+    if orientation != Orientation::NoTransforms {
+        img.apply_orientation(orientation);
+    }
+    Ok(Some(img.into_rgba16()))
+}
+
+/// The 16-bit pipeline for a PNG/TIFF source: decode, edit, resize, all at 16 bits.
+fn prepare_wide(
+    bytes: &[u8],
+    opts: &Options,
+    limits: &Limits,
+    format: Format,
+) -> Result<Option<Rgba16Image>, ForgeError> {
+    let img = match format {
+        Format::Png => decode_wide(png_decoder(bytes, format, limits)?, format, limits)?,
+        Format::Tiff => {
+            let mut reader =
+                image::ImageReader::with_format(Cursor::new(bytes), image::ImageFormat::Tiff);
+            reader.limits(decoder_limits(limits));
+            let d = reader.into_decoder().map_err(|e| decode_error(e, format))?;
+            decode_wide(d, format, limits)?
+        }
+        _ => None,
+    };
+    let Some(img) = img else { return Ok(None) };
+    let img = match &opts.recipe {
+        Some(r) => crate::edit::apply_rgba16(img, r),
+        None => img,
+    };
+    let (mw, mh) = target_box(opts);
+    let (w, h) = img.dimensions();
+    let (nw, nh) = fit(w, h, mw, mh);
+    if (nw, nh) == (w, h) {
+        return Ok(Some(img));
+    }
+    resize::lanczos3_rgba16(&img, nw, nh).map(Some)
 }
 
 /// GIF: `dimensions()` (and the probe) report the logical screen, but `image` decodes a
@@ -319,6 +394,14 @@ fn decode_ico_bmp(d: &[u8], limits: &Limits) -> Result<RgbaImage, ForgeError> {
     RgbaImage::from_raw(w, h, out).ok_or_else(bad)
 }
 
+/// The recipe's edits (crop, rotate, flip, tone), applied before the resize box so the box judges the edited size.
+fn edit_first(img: RgbaImage, opts: &Options) -> RgbaImage {
+    match &opts.recipe {
+        Some(r) => crate::edit::apply_rgba8(img, r),
+        None => img,
+    }
+}
+
 /// Fit inside the box keeping the aspect ratio; never upscale. Integer maths in u64.
 fn fit(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
     let (mw, mh) = (max_w.max(1), max_h.max(1));
@@ -381,6 +464,9 @@ fn check_avif_size(w: u32, h: u32, cap: u64) -> Result<(), ForgeError> {
 /// running in a browser should still interrupt very long conversions with a watchdog.
 pub fn prepare(bytes: &[u8], opts: &Options, limits: &Limits) -> Result<RgbaImage, ForgeError> {
     let p = probe(bytes, limits)?;
+    if let Some(wide) = prepare_wide(bytes, opts, limits, p.format)? {
+        return Ok(crate::wide::dither_to_rgba8(&wide));
+    }
     let decoded = match p.format {
         Format::Avif => {
             return Err(ForgeError::Unsupported {
@@ -388,7 +474,7 @@ pub fn prepare(bytes: &[u8], opts: &Options, limits: &Limits) -> Result<RgbaImag
                 write: false,
             });
         }
-        Format::Svg => return resize(svg::rasterize(bytes, opts, limits)?, opts),
+        Format::Svg => return resize(edit_first(svg::rasterize(bytes, opts, limits)?, opts), opts),
         Format::Ico => decode_ico(bytes, limits)?,
         Format::Png => decode_png(bytes, Format::Png, limits)?,
         Format::Gif => decode_gif(bytes, limits)?,
@@ -401,7 +487,7 @@ pub fn prepare(bytes: &[u8], opts: &Options, limits: &Limits) -> Result<RgbaImag
         rgba = dynimg.into_rgba8(); // still Rgba8: no conversion
     }
     let rgba = color::to_srgb(rgba, decoded.icc);
-    resize(rgba, opts)
+    resize(edit_first(rgba, opts), opts)
 }
 
 /// Pixels the browser decoded (AVIF): check the limit and the buffer size, then resize.
@@ -418,7 +504,7 @@ pub fn prepare_rgba(
     if img.as_raw().len() as u64 != u64::from(width) * u64::from(height) * 4 {
         return Err(corrupt("rgba buffer size mismatch"));
     }
-    resize(img, opts)
+    resize(edit_first(img, opts), opts)
 }
 
 /// Straight-alpha RGBA -> RGB composited onto `bg`.
@@ -474,6 +560,7 @@ pub fn encode(img: &RgbaImage, opts: &Options) -> Result<Vec<u8>, ForgeError> {
         Format::WebP => {
             WebPEncoder::new_lossless(&mut out).write_image(rgba, w, h, ExtendedColorType::Rgba8)
         }
+        #[cfg(feature = "avif-encode")]
         Format::Avif => {
             check_avif_size(w, h, AVIF_MAX_ENCODE_PIXELS)?;
             AvifEncoder::new_with_speed_quality(&mut out, AVIF_SPEED, q).write_image(
@@ -482,6 +569,14 @@ pub fn encode(img: &RgbaImage, opts: &Options) -> Result<Vec<u8>, ForgeError> {
                 h,
                 ExtendedColorType::Rgba8,
             )
+        }
+        // Built without the encoder (the browser's main package): AVIF output lives in `image-forge-avif`.
+        #[cfg(not(feature = "avif-encode"))]
+        Format::Avif => {
+            return Err(ForgeError::Unsupported {
+                format: Format::Avif,
+                write: true,
+            });
         }
         Format::Gif => GifEncoder::new_with_speed(&mut out, GIF_SPEED).write_image(
             rgba,
@@ -518,17 +613,36 @@ pub fn encode(img: &RgbaImage, opts: &Options) -> Result<Vec<u8>, ForgeError> {
 /// would exceed `min(limits.max_pixels, AVIF_MAX_ENCODE_PIXELS)`; for raster input this is
 /// decided from the header (and the resize box) before anything is decoded.
 pub fn convert(bytes: &[u8], opts: &Options, limits: &Limits) -> Result<Vec<u8>, ForgeError> {
+    // Built without the AVIF encoder: refuse before probing or decoding anything.
+    #[cfg(not(feature = "avif-encode"))]
+    if opts.target == Format::Avif {
+        return Err(ForgeError::Unsupported {
+            format: Format::Avif,
+            write: true,
+        });
+    }
     let avif_cap = limits.max_pixels.min(AVIF_MAX_ENCODE_PIXELS);
     if opts.target == Format::Avif {
         let p = probe(bytes, limits)?;
         if p.format != Format::Svg {
-            // EXIF orientation may swap the sides, so take the smaller of both fits.
+            // A crop is the only edit that changes the pixel count: judge the cropped size. Rotation and flips keep
+            // it (EXIF orientation may swap the sides, so the smaller of both fits is taken below anyway).
+            let (pw, ph) = opts
+                .recipe
+                .as_ref()
+                .map_or((p.width, p.height), |r| r.cropped_size(p.width, p.height));
             let (mw, mh) = target_box(opts);
             let area = |(w, h): (u32, u32)| u64::from(w) * u64::from(h);
-            let a = area(fit(p.width, p.height, mw, mh)).min(area(fit(p.height, p.width, mw, mh)));
+            let a = area(fit(pw, ph, mw, mh)).min(area(fit(ph, pw, mw, mh)));
             if a > avif_cap {
                 return Err(ForgeError::Encode("image too large for avif"));
             }
+        }
+    }
+    if matches!(opts.target, Format::Png | Format::Tiff) {
+        let p = probe(bytes, limits)?;
+        if let Some(wide) = prepare_wide(bytes, opts, limits, p.format)? {
+            return crate::wide::encode_wide(wide, opts.target);
         }
     }
     let img = prepare(bytes, opts, limits)?;

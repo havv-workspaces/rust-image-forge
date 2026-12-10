@@ -6,10 +6,13 @@ name: release
 #
 # Releases come from `main` only. It must be the repository's default branch, because scheduled
 # workflows only run there; the `decide` job refuses any other ref (also for workflow_dispatch
-# on another branch). There is
-# no version-bump workflow and no bot commit: the owner bumps the version on dev and promotes
-# dev to main. Only the `publish` job has a write token; it runs no repository code, it only
-# attaches the artifacts that the checked jobs built.
+# on another branch). There is no version-bump workflow and no bot commit: the owner bumps the
+# version on dev and promotes dev to main. Only the `publish` job has a write token; it runs no
+# repository code, it only attaches the artifacts that the checked jobs built.
+#
+# Required repository settings (set by the owner, not by this file): environment `release` with the
+# deployment branch policy limited to `main` and NO required reviewers or wait timer (an approval
+# would stall the unattended nightly run), and the ruleset `protect-tags` on `refs/tags/v*`.
 on:
   schedule:
     - cron: "17 2 * * *"
@@ -61,14 +64,22 @@ jobs:
     permissions:
       contents: read
     uses: ./.github/workflows/ci.yml
+    secrets:
+      RUST_SHARED_DEPLOY_KEY: ${{ secrets.RUST_SHARED_DEPLOY_KEY }}
 
   publish:
     needs: [decide, checks]
     if: needs.decide.outputs.go == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # The environment only accepts the main branch (deployment branch policy), so a release cannot be
+    # published from any other ref, whatever the workflow input says.
+    environment: release
     permissions:
       contents: write
+      # provenance attestation (OIDC token + attestation store); only this job gets them
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -82,13 +93,25 @@ jobs:
         run: |
           set -euo pipefail
           ls -l
-          test "$(ls | wc -l)" -eq 4
+          test "$(ls | wc -l)" -eq 8
           # Integrity across the job boundary: hashes computed right after packing.
           sha256sum --check "image-forge-wasm-v${VERSION}.tgz.sha256"
           sha256sum --check "image-forge-worker-v${VERSION}.tgz.sha256"
-          sha256sum "image-forge-wasm-v${VERSION}.tgz" "image-forge-worker-v${VERSION}.tgz" > SHA256SUMS
+          sha256sum --check "image-forge-provenance-v${VERSION}.tgz.sha256"
+          sha256sum --check "image-forge-avif-v${VERSION}.tgz.sha256"
+          sha256sum "image-forge-wasm-v${VERSION}.tgz" "image-forge-worker-v${VERSION}.tgz" "image-forge-provenance-v${VERSION}.tgz" "image-forge-avif-v${VERSION}.tgz" > SHA256SUMS
           cat SHA256SUMS
           sha256sum --check SHA256SUMS
+      # A signed statement that exactly these tarballs were built by this workflow from this commit; the web
+      # repo verifies it (`gh attestation verify`) before it unpacks them. Created before the release exists.
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/image-forge-wasm-v${{ needs.decide.outputs.version }}.tgz
+            dist/image-forge-worker-v${{ needs.decide.outputs.version }}.tgz
+            dist/image-forge-provenance-v${{ needs.decide.outputs.version }}.tgz
+            dist/image-forge-avif-v${{ needs.decide.outputs.version }}.tgz
       - name: Publish release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -109,5 +132,7 @@ jobs:
           gh release create "v${VERSION}" \
             "image-forge-wasm-v${VERSION}.tgz" \
             "image-forge-worker-v${VERSION}.tgz" \
+            "image-forge-provenance-v${VERSION}.tgz" \
+            "image-forge-avif-v${VERSION}.tgz" \
             SHA256SUMS \
             --target "$GITHUB_SHA" --title "v${VERSION}" --generate-notes --latest

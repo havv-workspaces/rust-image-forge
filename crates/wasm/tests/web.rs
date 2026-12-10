@@ -32,6 +32,10 @@ fn convert_rgba(rgba: &Uint8Array, w: u32, h: u32, options: JsValue) -> Result<V
     api::convert_rgba(rgba.as_ref(), &w.into(), &h.into(), &options)
 }
 
+fn prepare_rgba(rgba: &Uint8Array, w: u32, h: u32, options: JsValue) -> Result<JsValue, JsError> {
+    api::prepare_rgba(rgba.as_ref(), &w.into(), &h.into(), &options)
+}
+
 fn opts(json: &str) -> JsValue {
     js_sys::JSON::parse(json).unwrap()
 }
@@ -89,7 +93,8 @@ fn formats_lists_jpeg_writable() {
     assert_eq!(get(&jpeg, "write").as_bool(), Some(true));
     let avif = find("avif");
     assert_eq!(get(&avif, "read").as_bool(), Some(false));
-    assert_eq!(get(&avif, "write").as_bool(), Some(true));
+    // the main package has no AVIF encoder (the `image-forge-avif` package does)
+    assert_eq!(get(&avif, "write").as_bool(), Some(false));
     let svg = find("svg");
     assert_eq!(get(&svg, "read").as_bool(), Some(true));
     assert_eq!(get(&svg, "write").as_bool(), Some(false));
@@ -205,16 +210,37 @@ fn convert_rgba_rejects_too_many_pixels() {
 }
 
 #[wasm_bindgen_test]
-fn avif_encode_runs_in_wasm() {
+fn avif_output_lives_in_its_own_package() {
+    // This package is built without the encoder (the `image-forge-avif` package has it).
     let src = fixtures::png_of(&fixtures::gradient(64, 64));
-    let t0 = js_sys::Date::now();
-    let out = convert(&src, opts(r#"{"target":"avif","quality":60}"#)).unwrap();
-    let ms = js_sys::Date::now() - t0;
-    console_log!("avif 64x64 convert in wasm: {} ms, {} bytes", ms, out.len());
-    assert_eq!(&out[4..12], b"ftypavif");
-    // Pixels the browser decoded go through the same encoder.
-    let out = convert_rgba(&rgba_of(64, 64), 64, 64, opts(r#"{"target":"avif"}"#)).unwrap();
-    assert_eq!(&out[4..12], b"ftypavif");
+    let e = convert(&src, opts(r#"{"target":"avif","quality":60}"#)).unwrap_err();
+    assert_eq!(message(e), "unsupported");
+    let e = convert_rgba(&rgba_of(64, 64), 64, 64, opts(r#"{"target":"avif"}"#)).unwrap_err();
+    assert_eq!(message(e), "unsupported");
+}
+
+#[wasm_bindgen_test]
+fn prepare_rgba_applies_the_resize_box() {
+    let p = prepare_rgba(
+        &rgba_of(64, 32),
+        64,
+        32,
+        opts(r#"{"target":"avif","maxWidth":16}"#),
+    )
+    .unwrap();
+    assert_eq!(get(&p, "width").as_f64(), Some(16.0));
+    assert_eq!(get(&p, "height").as_f64(), Some(8.0));
+    let rgba: Uint8Array = get(&p, "rgba").unchecked_into();
+    assert_eq!(rgba.length(), 16 * 8 * 4);
+    // same validation as convertRgba: a wrong buffer length is refused before anything is copied
+    let e = prepare_rgba(
+        &Uint8Array::new_with_length(10),
+        64,
+        32,
+        opts(r#"{"target":"avif"}"#),
+    )
+    .unwrap_err();
+    assert_eq!(message(e), "corrupt");
 }
 
 #[wasm_bindgen_test]
@@ -351,4 +377,201 @@ fn max_size_noise_jpeg_converts_to_png() {
         pages
     );
     assert_eq!(&png[..4], &[0x89, b'P', b'N', b'G']);
+}
+
+fn inspect(bytes: &[u8]) -> Result<JsValue, JsError> {
+    api::inspect(&u8a(bytes))
+}
+
+fn strip_metadata(bytes: &[u8], keep_icc: bool) -> Result<Vec<u8>, JsError> {
+    api::strip_metadata(&u8a(bytes), &keep_icc.into())
+}
+
+fn convert_to_target(bytes: &[u8], options: JsValue, target: f64) -> Result<JsValue, JsError> {
+    api::convert_to_target(&u8a(bytes), &options, &target.into())
+}
+
+#[wasm_bindgen_test]
+fn inspect_reports_what_the_file_declares() {
+    let plain = inspect(&fixtures::jpeg(16, 16, 80)).unwrap();
+    assert_eq!(get(&plain, "format").as_string().as_deref(), Some("jpeg"));
+    assert_eq!(get(&plain, "hasExif").as_bool(), Some(false));
+    assert_eq!(get(&get(&plain, "c2pa"), "present").as_bool(), Some(false));
+
+    let rotated = inspect(&fixtures::jpeg_with_orientation(16, 16, 6)).unwrap();
+    assert_eq!(get(&rotated, "hasExif").as_bool(), Some(true));
+    assert_eq!(get(&rotated, "orientation").as_f64(), Some(6.0));
+
+    let all = inspect(&fixtures::jpeg_with_all_metadata()).unwrap();
+    assert_eq!(get(&all, "hasXmp").as_bool(), Some(true));
+    assert_eq!(get(&all, "hasIcc").as_bool(), Some(true));
+    let png = inspect(&fixtures::png_with_all_metadata()).unwrap();
+    assert_eq!(get(&png, "format").as_string().as_deref(), Some("png"));
+    assert_eq!(get(&png, "hasXmp").as_bool(), Some(true));
+}
+
+#[wasm_bindgen_test]
+fn inspect_and_strip_errors_are_fixed_codes() {
+    assert_eq!(message(inspect(b"hello").unwrap_err()), "unknown_format");
+    assert_eq!(
+        message(strip_metadata(b"hello", true).unwrap_err()),
+        "unknown_format"
+    );
+    let mut jpeg = fixtures::jpeg_with_all_metadata();
+    jpeg.truncate(30);
+    assert_eq!(message(inspect(&jpeg).unwrap_err()), "corrupt");
+    assert_eq!(message(strip_metadata(&jpeg, true).unwrap_err()), "corrupt");
+    let e = api::strip_metadata(&u8a(&fixtures::jpeg(8, 8, 80)), &JsValue::from_str("yes"))
+        .unwrap_err();
+    assert_eq!(message(e), "bad_options");
+}
+
+#[wasm_bindgen_test]
+fn strip_metadata_removes_xmp_keeps_the_picture_and_honours_the_icc_flag() {
+    let src = fixtures::jpeg_with_all_metadata();
+    let kept = strip_metadata(&src, true).unwrap();
+    let info = inspect(&kept).unwrap();
+    assert_eq!(get(&info, "hasXmp").as_bool(), Some(false));
+    assert_eq!(get(&info, "hasIcc").as_bool(), Some(true));
+    let dropped = strip_metadata(&src, false).unwrap();
+    assert_eq!(
+        get(&inspect(&dropped).unwrap(), "hasIcc").as_bool(),
+        Some(false)
+    );
+    // still a decodable image of the same size
+    let png = convert(&dropped, opts(r#"{"target":"png"}"#)).unwrap();
+    assert_eq!(&png[..4], &[0x89, b'P', b'N', b'G']);
+    assert!(dropped.len() < src.len());
+}
+
+#[wasm_bindgen_test]
+fn dhash_rgba_is_sixteen_hex_digits_and_checks_its_input() {
+    let h = api::dhash_rgba(rgba_of(32, 32).as_ref(), &32u32.into(), &32u32.into()).unwrap();
+    assert_eq!(h.len(), 16);
+    assert!(h.chars().all(|c| c.is_ascii_hexdigit()));
+    let e = api::dhash_rgba(rgba_of(32, 32).as_ref(), &31u32.into(), &32u32.into()).unwrap_err();
+    assert_eq!(message(e), "corrupt");
+    let e = api::dhash_rgba(
+        Uint8Array::new_with_length(0).as_ref(),
+        &0u32.into(),
+        &0u32.into(),
+    )
+    .unwrap_err();
+    assert_eq!(message(e), "corrupt");
+}
+
+#[wasm_bindgen_test]
+fn convert_to_target_finds_a_jpeg_quality_that_fits() {
+    let src = fixtures::png_of(&fixtures::gradient(128, 128));
+    let big = convert_to_target(&src, opts(r#"{"target":"jpeg"}"#), 100_000_000.0).unwrap();
+    assert_eq!(get(&big, "reached").as_bool(), Some(true));
+    assert_eq!(get(&big, "quality").as_f64(), Some(100.0));
+    let full = get(&big, "bytes").unchecked_into::<Uint8Array>().length();
+    let budget = f64::from(full / 2);
+    let fit = convert_to_target(&src, opts(r#"{"target":"jpeg"}"#), budget).unwrap();
+    assert_eq!(get(&fit, "reached").as_bool(), Some(true));
+    assert!(f64::from(get(&fit, "bytes").unchecked_into::<Uint8Array>().length()) <= budget);
+    let tiny = convert_to_target(&src, opts(r#"{"target":"jpeg"}"#), 10.0).unwrap();
+    assert_eq!(get(&tiny, "reached").as_bool(), Some(false));
+    assert_eq!(get(&tiny, "quality").as_f64(), Some(1.0));
+}
+
+#[wasm_bindgen_test]
+fn convert_to_target_refuses_other_targets_and_bad_budgets() {
+    let src = fixtures::png(8, 8, [1, 2, 3, 255]);
+    assert_eq!(
+        message(convert_to_target(&src, opts(r#"{"target":"png"}"#), 1000.0).unwrap_err()),
+        "unsupported"
+    );
+    for bad in [0.0, -5.0, f64::NAN, f64::INFINITY, 1.5, 4_294_967_296.0] {
+        assert_eq!(
+            message(convert_to_target(&src, opts(r#"{"target":"jpeg"}"#), bad).unwrap_err()),
+            "bad_options",
+            "{bad}"
+        );
+    }
+}
+
+#[wasm_bindgen_test]
+fn recipe_rotates_and_crops_in_wasm() {
+    let src = fixtures::png_of(&fixtures::gradient(40, 20));
+    let out = convert(
+        &src,
+        opts(r#"{"target":"png","recipe":{"v":1,"rotate":90}}"#),
+    )
+    .unwrap();
+    let dec = image::load_from_memory(&out).unwrap();
+    assert_eq!((dec.width(), dec.height()), (20, 40));
+    let out = convert(&src, opts(r#"{"target":"png","recipe":{"crop":{"x":4,"y":2,"w":10,"h":6},"exposure":1,"curve":[[0,0],[0.5,0.7],[1,1]]}}"#)).unwrap();
+    let dec = image::load_from_memory(&out).unwrap();
+    assert_eq!((dec.width(), dec.height()), (10, 6));
+    // null and absent recipes are plain conversions
+    assert!(convert(&src, opts(r#"{"target":"png","recipe":null}"#)).is_ok());
+}
+
+#[wasm_bindgen_test]
+fn hostile_recipes_are_bad_options() {
+    let src = fixtures::png_of(&fixtures::gradient(8, 8));
+    let many = format!("[{}]", ["[0.5,0.5]"; 17].join(","));
+    for bad in [
+        r#"{"target":"png","recipe":5}"#.to_string(),
+        r#"{"target":"png","recipe":"x"}"#.to_string(),
+        r#"{"target":"png","recipe":[]}"#.to_string(),
+        r#"{"target":"png","recipe":{"exposure":"1"}}"#.to_string(),
+        r#"{"target":"png","recipe":{"flipH":1}}"#.to_string(),
+        r#"{"target":"png","recipe":{"crop":{"x":1,"y":1,"w":1}}}"#.to_string(),
+        r#"{"target":"png","recipe":{"crop":{"x":-1,"y":1,"w":1,"h":1}}}"#.to_string(),
+        r#"{"target":"png","recipe":{"crop":{"x":4294967296,"y":1,"w":1,"h":1}}}"#.to_string(),
+        r#"{"target":"png","recipe":{"curve":{"0":[0,0],"length":1}}}"#.to_string(),
+        r#"{"target":"png","recipe":{"curve":[[0,0,0]]}}"#.to_string(),
+        r#"{"target":"png","recipe":{"curve":[["a",0]]}}"#.to_string(),
+        format!(r#"{{"target":"png","recipe":{{"curve":{many}}}}}"#),
+    ] {
+        let e = convert(&src, opts(&bad)).unwrap_err();
+        assert_eq!(message(e), "bad_options", "{bad}");
+    }
+}
+
+#[wasm_bindgen_test]
+fn wild_but_valid_recipe_values_are_clamped_not_rejected() {
+    let src = fixtures::png_of(&fixtures::gradient(8, 8));
+    // a counter-clockwise or fractional rotation is normalised (quarter turns only), not an error
+    let out = convert(
+        &src,
+        opts(r#"{"target":"png","recipe":{"rotate":-90,"v":999}}"#),
+    )
+    .unwrap();
+    let dec = image::load_from_memory(&out).unwrap();
+    assert_eq!((dec.width(), dec.height()), (8, 8));
+    let out = convert(&src, opts(r#"{"target":"png","recipe":{"rotate":90.5}}"#)).unwrap();
+    assert_eq!(image::load_from_memory(&out).unwrap().width(), 8);
+    let out = convert(&src, opts(r#"{"target":"png","recipe":{"exposure":1e30,"contrast":-1e9,"rotate":45,"crop":{"x":4294967295,"y":4294967295,"w":4294967295,"h":0}}}"#)).unwrap();
+    let dec = image::load_from_memory(&out).unwrap();
+    assert!(dec.width() >= 1 && dec.height() >= 1);
+}
+
+#[wasm_bindgen_test]
+fn preview_applies_the_recipe_like_the_export_and_exposes_the_curve() {
+    let px = rgba_of(8, 4);
+    let p = api::apply_recipe_preview(
+        px.as_ref(),
+        &8u32.into(),
+        &4u32.into(),
+        &opts(r#"{"rotate":90,"exposure":1}"#),
+    )
+    .unwrap();
+    assert_eq!(
+        (get(&p, "width").as_f64(), get(&p, "height").as_f64()),
+        (Some(4.0), Some(8.0))
+    );
+    // null recipe = identity
+    let p =
+        api::apply_recipe_preview(px.as_ref(), &8u32.into(), &4u32.into(), &JsValue::NULL).unwrap();
+    let out: Uint8Array = get(&p, "rgba").unchecked_into();
+    assert_eq!(out.to_vec(), px.to_vec());
+    let lut = api::curve_lut(&opts(r#"{"curve":[[0,0],[0.25,0.5],[1,1]]}"#), &5u32.into()).unwrap();
+    assert_eq!(lut.len(), 5);
+    assert!(lut[1] > 0.25, "shadows lifted: {lut:?}");
+    let e = api::curve_lut(&opts("5"), &5u32.into()).unwrap_err();
+    assert_eq!(message(e), "bad_options");
 }

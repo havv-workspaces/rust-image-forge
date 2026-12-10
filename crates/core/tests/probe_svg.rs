@@ -243,3 +243,40 @@ fn svg_viewbox_is_checked_in_f32_like_usvg() {
         (5, 6)
     );
 }
+
+/// usvg reads `width`/`height`/`viewBox` from the plain, SVG, XLink and XML namespaces (first one in document
+/// order wins) and ignores every other namespace; the probe must see the same document size.
+#[test]
+fn svg_size_attributes_follow_usvg_namespace_rules() {
+    let svg = |attrs: &str| {
+        format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:s=\"http://www.w3.org/2000/svg\" xmlns:n=\"urn:x\" {attrs}/>"
+        )
+        .into_bytes()
+    };
+    // SVG-namespaced size, no plain one
+    assert_eq!(
+        size(on_small_stack(svg("s:width=\"60\" s:height=\"40\""))),
+        (60, 40)
+    );
+    // the first accepted one in document order wins over a later plain one
+    assert_eq!(
+        size(on_small_stack(svg(
+            "s:width=\"60\" width=\"7\" height=\"40\""
+        ))),
+        (60, 40)
+    );
+    // an unknown namespace is ignored
+    assert_eq!(
+        size(on_small_stack(svg(
+            "n:width=\"60\" width=\"7\" height=\"40\""
+        ))),
+        (7, 40)
+    );
+    // a huge SVG-namespaced size is refused by the probe itself, not only later
+    let huge = on_small_stack(svg("s:width=\"60000\" s:height=\"60000\""));
+    assert!(
+        matches!(huge, Err(ForgeError::TooManyPixels { .. })),
+        "{huge:?}"
+    );
+}

@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+use image_forge_core::edit::{MAX_CURVE_POINTS, Recipe, Rect};
 use image_forge_core::{ForgeError, Format, Limits, Options};
 use js_sys::{Array, ArrayBuffer, JsString, Object, Reflect, Uint8Array, Uint8ClampedArray};
 use serde::{Serialize, Serializer};
@@ -26,6 +27,28 @@ export interface Options {
   background?: [number, number, number];
   /** Raster width for SVG input (default 1024, clamped to 1..=16384). */
   svgWidth?: number | null;
+  /** Non-destructive edits, applied after decoding and before resizing. */
+  recipe?: Recipe | null;
+}
+
+/** An edit recipe (see the web app's `Recipe`): geometry in source pixels, tone values clamped to their ranges. */
+export interface Recipe {
+  v?: number;
+  crop?: { x: number; y: number; w: number; h: number } | null;
+  /** Clockwise degrees: 0, 90, 180, 270 (anything else is 0). */
+  rotate?: number;
+  flipH?: boolean;
+  flipV?: boolean;
+  /** -3..=3 EV. */
+  exposure?: number;
+  /** -1..=1. */
+  contrast?: number;
+  /** -1..=1. */
+  saturation?: number;
+  /** -1..=1, positive is warmer. */
+  temperature?: number;
+  /** Tone curve points `[input, output]` in 0..=1, at most 16. */
+  curve?: [number, number][];
 }
 
 export interface FormatInfo {
@@ -41,6 +64,32 @@ export interface ProbeResult {
   width: number;
   height: number;
   animated: boolean;
+}
+
+export interface Inspection {
+  format: "jpeg" | "png" | "webp";
+  hasExif: boolean;
+  hasGps: boolean;
+  /** Decimal degrees, when the file carries a readable position. */
+  gps?: { lat: number; lon: number };
+  camera?: string;
+  /** DateTimeOriginal as the camera wrote it. */
+  takenAt?: string;
+  software?: string;
+  orientation?: number;
+  hasXmp: boolean;
+  hasIptc: boolean;
+  hasIcc: boolean;
+  /** Content Credentials (C2PA) manifest store present in the file. */
+  c2pa: { present: boolean; bytes: number };
+}
+
+export interface TargetResult {
+  bytes: Uint8Array;
+  /** JPEG quality (1..=100) that was used. */
+  quality: number;
+  /** False when even quality 1 is over the budget: `bytes` is then the smallest result. */
+  reached: boolean;
 }
 
 export interface Prepared {
@@ -138,7 +187,131 @@ fn options(value: &JsValue) -> Result<Options, Code> {
         set("background", &rgb)?;
     }
 
-    serde_wasm_bindgen::from_value(clean.into()).map_err(|_| BAD_OPTIONS)
+    let mut opts: Options =
+        serde_wasm_bindgen::from_value(clean.into()).map_err(|_| BAD_OPTIONS)?;
+    opts.recipe = recipe(&get("recipe")?)?;
+    Ok(opts)
+}
+
+/// A plain object (prototype `Object.prototype` or `null`), or `BAD_OPTIONS`.
+fn plain_object(value: &JsValue) -> Result<(), Code> {
+    let bad = |_| BAD_OPTIONS;
+    if !value.is_object() {
+        return Err(BAD_OPTIONS);
+    }
+    let plain = Reflect::get_prototype_of(&Object::new()).map_err(bad)?;
+    let proto = Reflect::get_prototype_of(value).map_err(bad)?;
+    if proto.is_null() || JsValue::from(proto) == JsValue::from(plain) {
+        Ok(())
+    } else {
+        Err(BAD_OPTIONS)
+    }
+}
+
+/// Read the edit recipe field by field (no serde on the caller's object, like `options`). Absent or null means no
+/// edits. Numbers must be numbers (core clamps their range), `crop` coordinates must be integers in `0..=u32::MAX`,
+/// and `curve` at most `MAX_CURVE_POINTS` pairs. Every violation is `bad_options`.
+fn recipe(value: &JsValue) -> Result<Option<Recipe>, Code> {
+    let bad = |_| BAD_OPTIONS;
+    if value.is_undefined() || value.is_null() {
+        return Ok(None);
+    }
+    plain_object(value)?;
+    let get = |obj: &JsValue, key: &str| Reflect::get(obj, &JsValue::from_str(key)).map_err(bad);
+    let number = |obj: &JsValue, key: &str| -> Result<Option<f64>, Code> {
+        let v = get(obj, key)?;
+        if v.is_undefined() || v.is_null() {
+            return Ok(None);
+        }
+        v.as_f64().map(Some).ok_or(BAD_OPTIONS)
+    };
+    let flag = |obj: &JsValue, key: &str| -> Result<bool, Code> {
+        let v = get(obj, key)?;
+        if v.is_undefined() || v.is_null() {
+            return Ok(false);
+        }
+        v.as_bool().ok_or(BAD_OPTIONS)
+    };
+    let int = |f: f64| -> Result<u32, Code> {
+        if f.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(&f) {
+            Ok(f as u32)
+        } else {
+            Err(BAD_OPTIONS)
+        }
+    };
+
+    let mut r = Recipe::default();
+    if let Some(v) = number(value, "v")? {
+        // a version this build does not know is still a number: keep the default rather than fail
+        r.v = if (0.0..=255.0).contains(&v) {
+            v as u8
+        } else {
+            r.v
+        };
+    }
+    if let Some(v) = number(value, "rotate")? {
+        // quarter turns only: -90 is 270, anything that is not a multiple of 90 degrees is no rotation
+        let turns = v.rem_euclid(360.0);
+        r.rotate = if v.is_finite() && turns % 90.0 == 0.0 {
+            turns as u16
+        } else {
+            0
+        };
+    }
+    r.flip_h = flag(value, "flipH")?;
+    r.flip_v = flag(value, "flipV")?;
+    for (key, slot) in [
+        ("exposure", &mut r.exposure),
+        ("contrast", &mut r.contrast),
+        ("saturation", &mut r.saturation),
+        ("temperature", &mut r.temperature),
+    ] {
+        if let Some(v) = number(value, key)? {
+            *slot = v as f32;
+        }
+    }
+    let crop = get(value, "crop")?;
+    if !(crop.is_undefined() || crop.is_null()) {
+        plain_object(&crop)?;
+        let side =
+            |key: &str| -> Result<u32, Code> { int(number(&crop, key)?.ok_or(BAD_OPTIONS)?) };
+        r.crop = Some(Rect {
+            x: side("x")?,
+            y: side("y")?,
+            w: side("w")?,
+            h: side("h")?,
+        });
+    }
+    let curve = get(value, "curve")?;
+    if !(curve.is_undefined() || curve.is_null()) {
+        let array_proto = Reflect::get_prototype_of(&Array::new()).map_err(bad)?;
+        let is_array = |v: &JsValue| -> Result<bool, Code> {
+            let proto = Reflect::get_prototype_of(v).map_err(bad)?;
+            Ok(v.is_object() && JsValue::from(proto) == JsValue::from(array_proto.clone()))
+        };
+        if !is_array(&curve)? {
+            return Err(BAD_OPTIONS);
+        }
+        let len = get(&curve, "length")?.as_f64().ok_or(BAD_OPTIONS)?;
+        if !(0.0..=MAX_CURVE_POINTS as f64).contains(&len) {
+            return Err(BAD_OPTIONS);
+        }
+        for i in 0..len as u32 {
+            let pair = Reflect::get(&curve, &JsValue::from(i)).map_err(bad)?;
+            if !is_array(&pair)? || get(&pair, "length")?.as_f64() != Some(2.0) {
+                return Err(BAD_OPTIONS);
+            }
+            let at = |j: u32| -> Result<f32, Code> {
+                Reflect::get(&pair, &JsValue::from(j))
+                    .map_err(bad)?
+                    .as_f64()
+                    .map(|f| f as f32)
+                    .ok_or(BAD_OPTIONS)
+            };
+            r.curve.push((at(0)?, at(1)?));
+        }
+    }
+    Ok(Some(r))
 }
 
 /// A real `Uint8Array`, or a `Uint8ClampedArray` (what `ImageData.data` is). Anything
@@ -239,6 +412,42 @@ struct ProbeResult {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InspectionJs {
+    format: &'static str,
+    has_exif: bool,
+    has_gps: bool,
+    gps: Option<GpsJs>,
+    camera: Option<String>,
+    taken_at: Option<String>,
+    software: Option<String>,
+    orientation: Option<u16>,
+    has_xmp: bool,
+    has_iptc: bool,
+    has_icc: bool,
+    c2pa: C2paJs,
+}
+
+#[derive(Serialize)]
+struct GpsJs {
+    lat: f64,
+    lon: f64,
+}
+
+#[derive(Serialize)]
+struct C2paJs {
+    present: bool,
+    bytes: usize,
+}
+
+#[derive(Serialize)]
+struct TargetResult<'a> {
+    bytes: Bytes<'a>,
+    quality: u8,
+    reached: bool,
+}
+
+#[derive(Serialize)]
 struct Prepared<'a> {
     width: u32,
     height: u32,
@@ -259,7 +468,8 @@ fn format_list() -> Vec<FormatInfo> {
 }
 
 /// Every format core knows, with what core can read and write. AVIF is write-only here:
-/// the browser decodes AVIF (`createImageBitmap`) and passes the pixels to `convertRgba`.
+/// the browser decodes AVIF (`createImageBitmap`) and passes the pixels to `convertRgba`. AVIF *output* is not in
+/// this package (built without the encoder): it is `encodeAvif` of the `image-forge-avif` package.
 #[wasm_bindgen(unchecked_return_type = "FormatInfo[]")]
 pub fn formats() -> JsValue {
     // `FormatInfo` holds only strings and bools; serialisation cannot fail, and if it
@@ -280,6 +490,124 @@ pub fn probe(
         width: p.width,
         height: p.height,
         animated: p.animated,
+    })
+    .map_err(throw)
+}
+
+fn meta_error(e: image_forge_core::img_meta::MetaError) -> Code {
+    match e {
+        image_forge_core::img_meta::MetaError::Unknown => ForgeError::UnknownFormat.code(),
+        image_forge_core::img_meta::MetaError::Corrupt => corrupt("metadata container is damaged"),
+    }
+}
+
+/// What a JPEG, PNG or WebP declares about itself: EXIF (position, camera, time, software, orientation),
+/// XMP, IPTC, ICC and Content Credentials presence. Header parsing only; no pixel decode.
+#[wasm_bindgen(unchecked_return_type = "Inspection")]
+pub fn inspect(
+    #[wasm_bindgen(unchecked_param_type = "Uint8Array")] bytes: &JsValue,
+) -> Result<JsValue, JsError> {
+    use image_forge_core::img_meta::{C2paPresence, Format as MetaFormat};
+    let limits = Limits::default();
+    let bytes = read_input(bytes, &limits).map_err(throw)?;
+    let i = image_forge_core::img_meta::inspect(&bytes).map_err(|e| throw(meta_error(e)))?;
+    to_js(&InspectionJs {
+        format: match i.format {
+            MetaFormat::Jpeg => "jpeg",
+            MetaFormat::Png => "png",
+            MetaFormat::WebP => "webp",
+        },
+        has_exif: i.has_exif,
+        has_gps: i.has_gps,
+        gps: i.gps.map(|(lat, lon)| GpsJs { lat, lon }),
+        camera: i.camera,
+        taken_at: i.taken_at,
+        software: i.software,
+        orientation: i.orientation,
+        has_xmp: i.has_xmp,
+        has_iptc: i.has_iptc,
+        has_icc: i.has_icc,
+        c2pa: match i.c2pa {
+            C2paPresence::None => C2paJs {
+                present: false,
+                bytes: 0,
+            },
+            C2paPresence::Present { bytes } => C2paJs {
+                present: true,
+                bytes,
+            },
+        },
+    })
+    .map_err(throw)
+}
+
+/// The same file without personal metadata (EXIF, XMP, IPTC, comments, Content Credentials, trailing data);
+/// pixels are untouched and the EXIF orientation is kept. `keepIcc` keeps the colour profile.
+#[wasm_bindgen(js_name = stripMetadata)]
+pub fn strip_metadata(
+    #[wasm_bindgen(unchecked_param_type = "Uint8Array")] bytes: &JsValue,
+    #[wasm_bindgen(unchecked_param_type = "boolean")] keep_icc: &JsValue,
+) -> Result<Vec<u8>, JsError> {
+    let keep_icc = keep_icc.as_bool().ok_or(BAD_OPTIONS).map_err(throw)?;
+    let limits = Limits::default();
+    let bytes = read_input(bytes, &limits).map_err(throw)?;
+    image_forge_core::img_meta::strip(&bytes, keep_icc).map_err(|e| throw(meta_error(e)))
+}
+
+/// Difference hash (16 hex digits) of straight-alpha RGBA8 pixels, for finding duplicates: two images are
+/// likely the same when the Hamming distance of their hashes is at most 6.
+#[wasm_bindgen(js_name = dhashRgba)]
+pub fn dhash_rgba(
+    #[wasm_bindgen(unchecked_param_type = "Uint8Array")] rgba: &JsValue,
+    #[wasm_bindgen(unchecked_param_type = "number")] width: &JsValue,
+    #[wasm_bindgen(unchecked_param_type = "number")] height: &JsValue,
+) -> Result<String, JsError> {
+    let limits = Limits::default();
+    let src = byte_array(rgba).map_err(throw)?;
+    let (width, height) = (
+        dimension(width).map_err(throw)?,
+        dimension(height).map_err(throw)?,
+    );
+    let len = src.length(); // read once
+    rgba_len(u64::from(len), width, height, &limits).map_err(throw)?;
+    let pixels = copy_in(&src, len).map_err(throw)?;
+    let hash = image_forge_core::phash::dhash_rgba(&pixels, width, height)
+        .ok_or_else(|| throw(corrupt("rgba buffer size mismatch")))?;
+    Ok(format!("{hash:016x}"))
+}
+
+/// JPEG output at the highest quality whose size is at most `targetBytes` (`options.quality` is ignored; at
+/// most 8 encodes). Only the `jpeg` target is supported here: WebP's lossy encoder is the browser's.
+#[wasm_bindgen(js_name = convertToTarget, unchecked_return_type = "TargetResult")]
+pub fn convert_to_target(
+    #[wasm_bindgen(unchecked_param_type = "Uint8Array")] bytes: &JsValue,
+    #[wasm_bindgen(unchecked_param_type = "Options")] options: &JsValue,
+    #[wasm_bindgen(unchecked_param_type = "number")] target_bytes: &JsValue,
+) -> Result<JsValue, JsError> {
+    let opts = self::options(options).map_err(throw)?;
+    // refuse before any decoding: only JPEG has a quality search in the core
+    if opts.target != Format::Jpeg {
+        return Err(throw(
+            ForgeError::Unsupported {
+                format: opts.target,
+                write: true,
+            }
+            .code(),
+        ));
+    }
+    let budget = match target_bytes.as_f64() {
+        Some(f) if f.fract() == 0.0 && (1.0..=f64::from(u32::MAX)).contains(&f) => f as usize,
+        _ => return Err(throw(BAD_OPTIONS)),
+    };
+    let limits = Limits::default();
+    let bytes = read_input(bytes, &limits).map_err(throw)?;
+    let img = image_forge_core::prepare(&bytes, &opts, &limits).map_err(|e| throw(e.code()))?;
+    drop(bytes);
+    let t = image_forge_core::encode_to_target(&img, &opts, budget).map_err(|e| throw(e.code()))?;
+    to_js(&TargetResult {
+        bytes: Bytes(&t.bytes),
+        quality: t.quality,
+        reached: t.reached,
     })
     .map_err(throw)
 }
@@ -336,6 +664,47 @@ fn rgba_len(len: u64, width: u32, height: u32, limits: &Limits) -> Result<usize,
     usize::try_from(expected).map_err(|_| ForgeError::TooLarge { bytes: expected }.code())
 }
 
+/// The edit recipe on browser pixels, exactly as the export applies it (the reference the GPU preview is checked
+/// against). `recipe` as in `Options.recipe`; the result may have other dimensions (crop, quarter turns).
+#[wasm_bindgen(js_name = applyRecipePreview, unchecked_return_type = "Prepared")]
+pub fn apply_recipe_preview(
+    #[wasm_bindgen(unchecked_param_type = "Uint8Array")] rgba: &JsValue,
+    #[wasm_bindgen(unchecked_param_type = "number")] width: &JsValue,
+    #[wasm_bindgen(unchecked_param_type = "number")] height: &JsValue,
+    #[wasm_bindgen(unchecked_param_type = "Recipe")] recipe_value: &JsValue,
+) -> Result<JsValue, JsError> {
+    let r = recipe(recipe_value).map_err(throw)?.unwrap_or_default();
+    let limits = Limits::default();
+    let src = byte_array(rgba).map_err(throw)?;
+    let (w, h) = (
+        dimension(width).map_err(throw)?,
+        dimension(height).map_err(throw)?,
+    );
+    let len = src.length();
+    rgba_len(u64::from(len), w, h, &limits).map_err(throw)?;
+    let pixels = copy_in(&src, len).map_err(throw)?;
+    let img = image_forge_core::RgbaImage::from_raw(w, h, pixels)
+        .ok_or_else(|| throw(corrupt("rgba buffer size mismatch")))?;
+    let out = image_forge_core::edit::apply_rgba8(img, &r);
+    to_js(&Prepared {
+        width: out.width(),
+        height: out.height(),
+        rgba: Bytes(out.as_raw()),
+    })
+    .map_err(throw)
+}
+
+/// The recipe's tone curve sampled at `n` (2..=65536) points as a `Float32Array`, for the GPU lookup table.
+#[wasm_bindgen(js_name = curveLut)]
+pub fn curve_lut(
+    #[wasm_bindgen(unchecked_param_type = "Recipe")] recipe_value: &JsValue,
+    #[wasm_bindgen(unchecked_param_type = "number")] n: &JsValue,
+) -> Result<Vec<f32>, JsError> {
+    let r = recipe(recipe_value).map_err(throw)?.unwrap_or_default();
+    let n = dimension(n).map_err(throw)?;
+    Ok(r.curve_lut(n as usize))
+}
+
 /// Encode pixels the browser decoded (AVIF input). `rgba` is straight-alpha RGBA8,
 /// `width * height * 4` bytes (an `ImageData.data` `Uint8ClampedArray` also works).
 #[wasm_bindgen(js_name = convertRgba)]
@@ -346,6 +715,17 @@ pub fn convert_rgba(
     #[wasm_bindgen(unchecked_param_type = "Options")] options: &JsValue,
 ) -> Result<Vec<u8>, JsError> {
     let opts = self::options(options).map_err(throw)?;
+    let img = prepared_rgba(rgba, width, height, &opts)?;
+    image_forge_core::encode(&img, &opts).map_err(|e| throw(e.code()))
+}
+
+/// Validate and copy browser-decoded pixels, then orient/resize/flatten them like any other input.
+fn prepared_rgba(
+    rgba: &JsValue,
+    width: &JsValue,
+    height: &JsValue,
+    opts: &Options,
+) -> Result<image_forge_core::RgbaImage, JsError> {
     let limits = Limits::default();
     let src = byte_array(rgba).map_err(throw)?;
     let (width, height) = (
@@ -355,9 +735,27 @@ pub fn convert_rgba(
     let len = src.length(); // read once
     rgba_len(u64::from(len), width, height, &limits).map_err(throw)?;
     let pixels = copy_in(&src, len).map_err(throw)?;
-    let img = image_forge_core::prepare_rgba(pixels, width, height, &opts, &limits)
-        .map_err(|e| throw(e.code()))?;
-    image_forge_core::encode(&img, &opts).map_err(|e| throw(e.code()))
+    image_forge_core::prepare_rgba(pixels, width, height, opts, &limits)
+        .map_err(|e| throw(e.code()))
+}
+
+/// Like `prepare`, for pixels the browser decoded (AVIF input): applies the resize box, so the result can go to
+/// an encoder that lives elsewhere (the AVIF package).
+#[wasm_bindgen(js_name = prepareRgba, unchecked_return_type = "Prepared")]
+pub fn prepare_rgba(
+    #[wasm_bindgen(unchecked_param_type = "Uint8Array")] rgba: &JsValue,
+    #[wasm_bindgen(unchecked_param_type = "number")] width: &JsValue,
+    #[wasm_bindgen(unchecked_param_type = "number")] height: &JsValue,
+    #[wasm_bindgen(unchecked_param_type = "Options")] options: &JsValue,
+) -> Result<JsValue, JsError> {
+    let opts = self::options(options).map_err(throw)?;
+    let img = prepared_rgba(rgba, width, height, &opts)?;
+    to_js(&Prepared {
+        width: img.width(),
+        height: img.height(),
+        rgba: Bytes(img.as_raw()),
+    })
+    .map_err(throw)
 }
 
 #[cfg(test)]

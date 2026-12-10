@@ -92,6 +92,8 @@ pub(crate) fn rasterize(
             // refused any internal subset; an external id is never fetched.
             allow_dtd: true,
             nodes_limit: MAX_XML_NODES,
+            // No resolver: an external entity is never fetched (it would error if referenced).
+            entity_resolver: None,
         },
     )
     .map_err(|e| match e {
@@ -202,6 +204,52 @@ fn check_depth(b: &[u8]) -> Result<(), ForgeError> {
     Ok(())
 }
 
+/// The value of the attribute `name` that has NO namespace. Only used for `id`: a namespaced `id` is
+/// refused earlier (`check_ids_and_links`), so the plain one is the only one left.
+///
+/// roxmltree >= 0.21 matches `Node::attribute("a")` on the local name in ANY namespace and returns the
+/// first hit in document order, so `<e n:a="x" a="y"/>` would yield `x`; never call `attribute("name")` on
+/// SVG input without deciding which of the helpers below mirrors what usvg does for that attribute.
+pub(crate) fn plain_attr<'a>(n: roxmltree::Node<'a, '_>, name: &str) -> Option<&'a str> {
+    n.attributes()
+        .find(|a| a.name() == name && a.namespace().is_none())
+        .map(|a| a.value())
+}
+
+const SVG_NS: &str = "http://www.w3.org/2000/svg";
+const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
+
+/// Namespaces whose attributes usvg 0.49 copies into its tree (`svgtree/parse.rs` `parse_svg_element`).
+fn read_by_usvg(ns: Option<&str>) -> bool {
+    matches!(ns, None | Some(SVG_NS) | Some(XLINK_NS) | Some(XML_NS))
+}
+
+/// The attribute `name` as usvg's own lookup sees it: among the attributes in the namespaces usvg reads, the
+/// first one in document order. Used where the probe must agree with usvg (document size).
+pub(crate) fn usvg_attr<'a>(n: roxmltree::Node<'a, '_>, name: &str) -> Option<&'a str> {
+    n.attributes()
+        .find(|a| a.name() == name && read_by_usvg(a.namespace()))
+        .map(|a| a.value())
+}
+
+/// The longest value of `name` over the namespaces usvg reads: an upper bound for cost estimates, whichever
+/// duplicate usvg ends up using.
+fn longest_usvg_attr<'a>(n: roxmltree::Node<'a, '_>, name: &str) -> Option<&'a str> {
+    n.attributes()
+        .filter(|a| a.name() == name && read_by_usvg(a.namespace()))
+        .map(|a| a.value())
+        .max_by_key(|v| v.len())
+}
+
+/// The longest value of `name` in ANY namespace: usvg reads `style` with roxmltree's local-name lookup
+/// (first hit, any namespace), so the longest is a safe upper bound.
+fn longest_any_ns_attr<'a>(n: roxmltree::Node<'a, '_>, name: &str) -> Option<&'a str> {
+    n.attributes()
+        .filter(|a| a.name() == name)
+        .map(|a| a.value())
+        .max_by_key(|v| v.len())
+}
+
 const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
 
 /// `#id` of an href value, trimmed the lenient way (any Unicode whitespace).
@@ -209,7 +257,7 @@ fn href_id(v: &str) -> Option<&str> {
     v.trim().strip_prefix('#').filter(|s| !s.is_empty())
 }
 
-/// svgtypes 0.15 `Stream::skip_spaces`.
+/// svgtypes 0.16 `Stream::skip_spaces`.
 fn svg_space(c: u8) -> bool {
     matches!(c, b' ' | b'\t' | b'\n' | b'\r')
 }
@@ -221,7 +269,7 @@ fn skip_svg_spaces(b: &[u8], mut i: usize) -> usize {
     i
 }
 
-/// svgtypes 0.15 `IRI::from_str` (funciri.rs `parse_iri`), which usvg uses for every
+/// svgtypes 0.16 `IRI::from_str` (funciri.rs `parse_iri`), which usvg uses for every
 /// `href` (svgtree/parse.rs `resolve_href`, text.rs `resolve_tref_text`): spaces, `#`,
 /// the link up to the first `' '` (so a TAB, CR, LF or NBSP stays in the id), then only
 /// spaces.
@@ -240,7 +288,7 @@ fn iri(v: &str) -> Option<&str> {
     (skip_svg_spaces(b, i) == b.len()).then_some(link)
 }
 
-/// svgtypes 0.15 `parse_func_iri` from the `url(` at byte `at`.
+/// svgtypes 0.16 `parse_func_iri` from the `url(` at byte `at`.
 fn func_iri(v: &str, at: usize) -> Option<&str> {
     let b = v.as_bytes();
     let mut i = skip_svg_spaces(b, at.saturating_add(4));
@@ -318,7 +366,7 @@ fn own_text(n: roxmltree::Node, inside_text: bool) -> u64 {
 fn path_vertices(n: roxmltree::Node) -> u64 {
     let len = ["d", "points"]
         .iter()
-        .filter_map(|a| n.attribute(*a))
+        .filter_map(|a| longest_usvg_attr(n, a))
         .map(str::len)
         .sum::<usize>();
     (len / 2) as u64
@@ -337,7 +385,7 @@ fn spaced_url(v: &str) -> bool {
 
 /// Links other than `<use>` and `<tref>` go through usvg's svgtree id map, which is
 /// last-wins, counts `xml:id`/`xlink:id`/`svg:id`, and reads `href` in any namespace
-/// (parse.rs:117-123, 230-245). Rather than mirror it, documents where the two maps
+/// (svgtree/parse.rs: `id_map` in `parse`, `links` in `parse_svg_element`). Rather than mirror it, documents where the two maps
 /// could differ are refused: a namespaced `id`, an `href` in a namespace other than
 /// XLink, or the same `id` on two elements. `url (...)` with whitespace is refused too.
 fn check_ids_and_links<'a>(
@@ -353,7 +401,7 @@ fn check_ids_and_links<'a>(
             return Err(corrupt("svg too complex"));
         }
     }
-    if let Some(id) = n.attribute("id")
+    if let Some(id) = plain_attr(n, "id")
         && !seen.insert(id)
     {
         return Err(corrupt("svg too complex"));
@@ -378,7 +426,7 @@ fn check_parsed(p: &crate::css::Parsed) -> Result<(), ForgeError> {
 fn vertex_bound(n: roxmltree::Node) -> u64 {
     let len = ["d", "points"]
         .iter()
-        .filter_map(|a| n.attribute(*a))
+        .filter_map(|a| longest_usvg_attr(n, a))
         .map(str::len)
         .sum::<usize>();
     u64::try_from(len / 2).unwrap_or(u64::MAX).saturating_add(3)
@@ -398,9 +446,9 @@ struct Frame {
     next: usize,
     size: u64,
     /// What usvg's svgtree parse does for this node: itself, its children, and the linked
-    /// subtree of every `<use>` (usvg-0.45.1 svgtree/parse.rs:546-621 re-runs
+    /// subtree of every `<use>` (usvg-0.49.0 svgtree/parse.rs re-runs
     /// `parse_xml_node`, which copies the attributes and applies the style sheet and the
-    /// `style` attribute again, parse.rs:377-383).
+    /// `style` attribute again, parse.rs `parse_xml_node`).
     parsed: crate::css::Parsed,
     depth: u32,
 }
@@ -423,6 +471,7 @@ fn check_references(doc: &roxmltree::Document) -> Result<(), ForgeError> {
     let mut depth_hist: Vec<u64> = Vec::new();
     // per node, what one parse of the element itself costs (children not included)
     let mut own = vec![crate::css::Parsed::default(); nodes.len()];
+    // the href a tref follows: usvg 0.49 (pinned exactly) lets the unprefixed `href` win over `xlink:href`
     let mut trefs: Vec<(usize, &str)> = Vec::new();
     // elements inside a `<text>` (only their text is copied by usvg)
     let mut in_text = vec![false; nodes.len()];
@@ -453,7 +502,8 @@ fn check_references(doc: &roxmltree::Document) -> Result<(), ForgeError> {
         }
         elements = elements.saturating_add(1);
         vertices = vertices.saturating_add(vertex_bound(*n));
-        let mut weight = crate::css::Parsed::element(n.attributes().count(), n.attribute("style"));
+        let mut weight =
+            crate::css::Parsed::element(n.attributes().count(), longest_any_ns_attr(*n, "style"));
         check_ids_and_links(*n, &mut seen_ids)?;
         let inside_text = n.tag_name().name() == "text"
             || n.parent()
@@ -470,17 +520,22 @@ fn check_references(doc: &roxmltree::Document) -> Result<(), ForgeError> {
         weight.vertices = path_vertices(*n);
         if n.tag_name().name() == "tref" {
             weight.trefs = 1;
-            if let Some(v) = n
-                .attribute((XLINK_NS, "href"))
-                .or_else(|| n.attribute("href"))
-            {
+            let href = n
+                .attributes()
+                .find(|a| a.name() == "href" && a.namespace().is_none())
+                .or_else(|| {
+                    n.attributes()
+                        .find(|a| a.name() == "href" && a.namespace() == Some(XLINK_NS))
+                })
+                .map(|a| a.value());
+            if let Some(v) = href {
                 trefs.push((i, v));
             }
         }
         if let Some(slot) = own.get_mut(i) {
             *slot = weight;
         }
-        if let Some(id) = n.attribute("id") {
+        if let Some(id) = plain_attr(*n, "id") {
             // ids are unique here (`check_ids_and_links`), so this map agrees with both of
             // usvg's: first-wins `id_map` for `<use>`/`<tref>` and the svgtree map
             ids.entry(id).or_insert(i);
@@ -490,6 +545,7 @@ fn check_references(doc: &roxmltree::Document) -> Result<(), ForgeError> {
             "style" => {
                 // usvg skips sheets with another `type` and reads only the first text
                 // child; more than one text child is refused rather than guessed at.
+                // usvg: `node.attribute("type")` (roxmltree local-name lookup, any namespace, first hit)
                 if n.attribute("type").is_none_or(|t| t == "text/css") {
                     let mut texts = n
                         .children()
@@ -944,4 +1000,35 @@ fn check_raster_cost(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod plain_attr_tests {
+    use super::plain_attr;
+
+    fn first<'a>(doc: &'a roxmltree::Document<'a>) -> roxmltree::Node<'a, 'a> {
+        doc.root_element()
+    }
+
+    #[test]
+    fn matches_only_attributes_without_a_namespace() {
+        // roxmltree >= 0.21 matches `attribute("a")` on the local name in ANY namespace and returns the
+        // first one in document order; the size checks must keep seeing only the plain attribute.
+        let doc = roxmltree::Document::parse("<e xmlns:n='urn:x' n:a='ns' a='plain'/>").unwrap();
+        assert_eq!(
+            first(&doc).attribute("a"),
+            Some("ns"),
+            "the premise: the library alone is not enough"
+        );
+        assert_eq!(plain_attr(first(&doc), "a"), Some("plain"));
+    }
+
+    #[test]
+    fn a_namespaced_attribute_alone_is_not_a_plain_one() {
+        let doc =
+            roxmltree::Document::parse("<e xmlns:n='urn:x' n:style='x' xml:space='preserve'/>")
+                .unwrap();
+        assert_eq!(plain_attr(first(&doc), "style"), None);
+        assert_eq!(plain_attr(first(&doc), "space"), None);
+    }
 }
