@@ -1694,6 +1694,7 @@ dependencies = [
  "serde_json",
  "shared-img-meta",
  "shared-phash",
+ "shared-tiles",
  "simplecss",
  "svgtypes",
  "thiserror 2.0.21",
@@ -3428,6 +3429,10 @@ dependencies = [
 
 [[package]]
 name = "shared-phash"
+version = "0.1.0"
+
+[[package]]
+name = "shared-tiles"
 version = "0.1.0"
 
 [[package]]

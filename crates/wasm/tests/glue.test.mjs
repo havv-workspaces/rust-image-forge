@@ -172,3 +172,102 @@ test("image byte inputs must be byte arrays", () => {
   // Still works afterwards.
   assert.equal(m.probe(png).width, 40);
 });
+
+// ---- on-device AI helpers: applyMask, tilePlan, Stitcher ----
+
+const alphaOf = (rgba) => Array.from({ length: rgba.length / 4 }, (_, i) => rgba[i * 4 + 3]);
+function rgbaImage(w, h, alpha = () => 255) {
+  const a = new Uint8Array(w * h * 4);
+  for (let i = 0; i < w * h; i++) a.set([i * 7 % 256, i * 13 % 256, 77, alpha(i)], i * 4);
+  return a;
+}
+
+test("applyMask: an all-255 mask returns the input alpha, all-0 clears it, colour is never touched", () => {
+  const img = rgbaImage(5, 4, (i) => (i * 31) % 256);
+  assert.deepEqual(Array.from(m.applyMask(img, 5, 4, new Uint8Array(6).fill(255), 3, 2, 0)), Array.from(img));
+  const cleared = m.applyMask(img, 5, 4, new Uint8Array(6), 3, 2, 0);
+  assert.deepEqual(alphaOf(cleared), new Array(20).fill(0));
+  for (let i = 0; i < 20; i++) assert.deepEqual(Array.from(cleared.subarray(i * 4, i * 4 + 3)), Array.from(img.subarray(i * 4, i * 4 + 3)));
+});
+
+test("applyMask: sizes and numbers are validated before any copy", () => {
+  const img = rgbaImage(4, 4);
+  const mask = new Uint8Array(4);
+  throwsCode(() => m.applyMask(img, 4, 4, new Uint8Array(3), 2, 2, 0), "corrupt");
+  throwsCode(() => m.applyMask(img.subarray(0, 10), 4, 4, mask, 2, 2, 0), "corrupt");
+  throwsCode(() => m.applyMask(img, 4, 4, mask, 2, 2, -1), "corrupt");
+  throwsCode(() => m.applyMask(img, 4, 4, mask, 2, 2, 1.5), "corrupt");
+  throwsCode(() => m.applyMask(img, 4, 4, "mask", 2, 2, 0), "corrupt");
+  throwsCode(() => m.applyMask(img, 100000, 100000, mask, 2, 2, 0), "too_many_pixels");
+  throwsCode(() => m.applyMask(img, 4, 4, new Float32Array(4), 2, 2, 0), "corrupt");
+});
+
+test("tilePlan: 1000x700 at 256 with 16 overlap is 4 x 3 tiles whose cores cover the image once", () => {
+  const tiles = m.tilePlan(1000, 700, 256, 16);
+  assert.equal(tiles.length, 12);
+  assert.equal(tiles.reduce((n, t) => n + t.w * t.h, 0), 1000 * 700);
+  assert.deepEqual(tiles[0], { x: 0, y: 0, w: 256, h: 256, padL: 0, padT: 0, padR: 16, padB: 16 });
+  const last = tiles.at(-1);
+  assert.equal(last.x + last.w, 1000);
+  assert.equal(last.y + last.h, 700);
+  assert.equal(last.padR, 0);
+  assert.equal(last.padB, 0);
+  throwsCode(() => m.tilePlan(-1, 4, 256, 16), "corrupt");
+  throwsCode(() => m.tilePlan(100000, 100000, 256, 16), "too_many_pixels");
+});
+
+/** What a perfect upscaler returns for the padded region of tile `t`: every pixel repeated `scale` times. */
+function modelOutput(src, w, t, scale) {
+  const x0 = t.x - t.padL, y0 = t.y - t.padT, tw = t.padL + t.w + t.padR, th = t.padT + t.h + t.padB;
+  const out = new Uint8Array(tw * scale * th * scale * 4);
+  for (let y = 0; y < th * scale; y++) {
+    for (let x = 0; x < tw * scale; x++) {
+      const i = ((y0 + Math.floor(y / scale)) * w + x0 + Math.floor(x / scale)) * 4;
+      out.set(src.subarray(i, i + 4), (y * tw * scale + x) * 4);
+    }
+  }
+  return out;
+}
+function nearest(src, w, h, scale) {
+  const out = new Uint8Array(w * scale * h * scale * 4);
+  for (let y = 0; y < h * scale; y++) for (let x = 0; x < w * scale; x++) out.set(src.subarray(((Math.floor(y / scale)) * w + Math.floor(x / scale)) * 4, ((Math.floor(y / scale)) * w + Math.floor(x / scale)) * 4 + 4), (y * w * scale + x) * 4);
+  return out;
+}
+
+test("Stitcher: tiles put back equal the whole image upscaled, at the model scale and at half of it", () => {
+  const [w, h] = [70, 45];
+  const src = rgbaImage(w, h);
+  for (const dstScale of [4, 2]) {
+    const st = new m.Stitcher(w * dstScale, h * dstScale, 4, dstScale);
+    for (const t of m.tilePlan(w, h, 32, 8)) st.add(modelOutput(src, w, t, 4), t);
+    const out = st.finish();
+    assert.deepEqual(Array.from(out), Array.from(nearest(src, w, h, dstScale)), `scale ${dstScale}`);
+  }
+});
+
+test("Stitcher: a constant image stays constant", () => {
+  const [w, h] = [50, 37];
+  const src = new Uint8Array(w * h * 4);
+  for (let i = 0; i < w * h; i++) src.set([10, 200, 30, 255], i * 4);
+  const st = new m.Stitcher(w * 4, h * 4, 4, 4);
+  for (const t of m.tilePlan(w, h, 16, 4)) st.add(modelOutput(src, w, t, 4), t);
+  const out = st.finish();
+  for (let i = 0; i < out.length; i += 4) assert.deepEqual(Array.from(out.subarray(i, i + 4)), [10, 200, 30, 255]);
+});
+
+test("Stitcher: bad tiles, sizes and scales are refused with fixed codes", () => {
+  throwsCode(() => new m.Stitcher(0, 4, 4, 4), "corrupt");
+  throwsCode(() => new m.Stitcher(4, 4, 3, 2), "corrupt");
+  throwsCode(() => new m.Stitcher(1, 1, 65536, 1), "corrupt");
+  throwsCode(() => new m.Stitcher(1, 1, 32, 1), "corrupt");
+  throwsCode(() => new m.Stitcher(100000, 100000, 4, 4), "too_many_pixels");
+  const st = new m.Stitcher(8, 8, 1, 1);
+  const tile = { x: 0, y: 0, w: 2, h: 2, padL: 0, padT: 0, padR: 0, padB: 0 };
+  throwsCode(() => st.add(new Uint8Array(15), tile), "corrupt");
+  throwsCode(() => st.add(new Uint8Array(16), { ...tile, x: 7 }), "corrupt");
+  throwsCode(() => st.add(new Uint8Array(16), { ...tile, w: "2" }), "corrupt");
+  throwsCode(() => st.add(new Uint8Array(16), null), "corrupt");
+  throwsCode(() => st.add("tile", tile), "corrupt");
+  st.add(new Uint8Array(16).fill(5), tile); // still usable after the refusals
+  assert.equal(st.finish()[0], 5);
+});
