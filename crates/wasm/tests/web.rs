@@ -32,6 +32,10 @@ fn convert_rgba(rgba: &Uint8Array, w: u32, h: u32, options: JsValue) -> Result<V
     api::convert_rgba(rgba.as_ref(), &w.into(), &h.into(), &options)
 }
 
+fn prepare_rgba(rgba: &Uint8Array, w: u32, h: u32, options: JsValue) -> Result<JsValue, JsError> {
+    api::prepare_rgba(rgba.as_ref(), &w.into(), &h.into(), &options)
+}
+
 fn opts(json: &str) -> JsValue {
     js_sys::JSON::parse(json).unwrap()
 }
@@ -89,7 +93,8 @@ fn formats_lists_jpeg_writable() {
     assert_eq!(get(&jpeg, "write").as_bool(), Some(true));
     let avif = find("avif");
     assert_eq!(get(&avif, "read").as_bool(), Some(false));
-    assert_eq!(get(&avif, "write").as_bool(), Some(true));
+    // the main package has no AVIF encoder (the `image-forge-avif` package does)
+    assert_eq!(get(&avif, "write").as_bool(), Some(false));
     let svg = find("svg");
     assert_eq!(get(&svg, "read").as_bool(), Some(true));
     assert_eq!(get(&svg, "write").as_bool(), Some(false));
@@ -205,16 +210,37 @@ fn convert_rgba_rejects_too_many_pixels() {
 }
 
 #[wasm_bindgen_test]
-fn avif_encode_runs_in_wasm() {
+fn avif_output_lives_in_its_own_package() {
+    // This package is built without the encoder (the `image-forge-avif` package has it).
     let src = fixtures::png_of(&fixtures::gradient(64, 64));
-    let t0 = js_sys::Date::now();
-    let out = convert(&src, opts(r#"{"target":"avif","quality":60}"#)).unwrap();
-    let ms = js_sys::Date::now() - t0;
-    console_log!("avif 64x64 convert in wasm: {} ms, {} bytes", ms, out.len());
-    assert_eq!(&out[4..12], b"ftypavif");
-    // Pixels the browser decoded go through the same encoder.
-    let out = convert_rgba(&rgba_of(64, 64), 64, 64, opts(r#"{"target":"avif"}"#)).unwrap();
-    assert_eq!(&out[4..12], b"ftypavif");
+    let e = convert(&src, opts(r#"{"target":"avif","quality":60}"#)).unwrap_err();
+    assert_eq!(message(e), "unsupported");
+    let e = convert_rgba(&rgba_of(64, 64), 64, 64, opts(r#"{"target":"avif"}"#)).unwrap_err();
+    assert_eq!(message(e), "unsupported");
+}
+
+#[wasm_bindgen_test]
+fn prepare_rgba_applies_the_resize_box() {
+    let p = prepare_rgba(
+        &rgba_of(64, 32),
+        64,
+        32,
+        opts(r#"{"target":"avif","maxWidth":16}"#),
+    )
+    .unwrap();
+    assert_eq!(get(&p, "width").as_f64(), Some(16.0));
+    assert_eq!(get(&p, "height").as_f64(), Some(8.0));
+    let rgba: Uint8Array = get(&p, "rgba").unchecked_into();
+    assert_eq!(rgba.length(), 16 * 8 * 4);
+    // same validation as convertRgba: a wrong buffer length is refused before anything is copied
+    let e = prepare_rgba(
+        &Uint8Array::new_with_length(10),
+        64,
+        32,
+        opts(r#"{"target":"avif"}"#),
+    )
+    .unwrap_err();
+    assert_eq!(message(e), "corrupt");
 }
 
 #[wasm_bindgen_test]

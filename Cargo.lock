@@ -1638,6 +1638,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "image-forge-avif"
+version = "0.2.0"
+dependencies = [
+ "image-forge-core",
+ "js-sys",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "image-forge-core"
 version = "0.2.0"
 dependencies = [

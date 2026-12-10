@@ -15,6 +15,8 @@ mod target;
 
 pub use error::ForgeError;
 pub use format::Format;
+/// The pixel type of `prepare`/`encode`, so callers need no `image` dependency of their own.
+pub use image::RgbaImage;
 pub use options::Options;
 pub use pipeline::{AVIF_MAX_ENCODE_PIXELS, convert, encode, prepare, prepare_rgba};
 pub use probe::{Limits, Probe, probe, sniff};

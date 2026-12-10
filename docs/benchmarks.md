@@ -127,6 +127,20 @@ thread; three runs each, in order.
 The browser numbers were not measured; the streaming writer is used only where the File System
 Access save picker exists (Chromium). Elsewhere the in-memory path with its 1.5 GiB cap is unchanged.
 
+## Package sizes (WebAssembly)
+
+Release builds with `wasm-pack build --target web --release`, 2026-12-10, `wasm-opt -O3` (main and AVIF) on the
+machine above. gzip is `gzip -9` of the `.wasm` file (what the browser downloads before HTTP compression).
+
+| Package | Raw | gzip |
+|---|---|---|
+| Main, before the split (AVIF encoder inside) | 3,381,353 bytes | 1,222,930 bytes |
+| Main, after the split (built without `avif-encode`) | 2,203,610 bytes | 828,742 bytes |
+| `image-forge-avif` (loaded only for AVIF output) | 1,516,282 bytes | 524,215 bytes |
+
+The main package shrinks by 34.8 % raw and 32.2 % gzip, so every conversion that is not AVIF loads about
+390 KB less. AVIF output now needs one more download (524 KB gzip) the first time it is used in a session.
+
 ## Fuzzing
 
 The libFuzzer targets (`fuzz/`) run in CI only. A deterministic mutation smoke test

@@ -9,9 +9,15 @@ publish = false
 [lib]
 crate-type = ["rlib"]
 
+[features]
+# AVIF output (rav1e). On by default for native use and tests; the browser package is built without it and the
+# `image-forge-avif` package carries the encoder, loaded only when someone converts to AVIF.
+default = ["avif-encode"]
+avif-encode = ["image/avif"]
+
 [dependencies]
 thiserror = "2"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "tga", "qoi", "pnm", "avif"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "tga", "qoi", "pnm"] }
 roxmltree = "0.21"
 svgtypes = { version = "0.16", default-features = false }
 qcms = { version = "0.3", default-features = false }

@@ -50,7 +50,7 @@ test("the wasm-bindgen version is read from exactly one Cargo.lock entry", () =>
 
 test("every job that loads the Cargo workspace checks the shared crates out first", () => {
   // `vendor/rust-shared` is a path dependency of the core crate: cargo needs it for any command, even cargo deny
-  for (const name of ["check", "advisories", "wasm", "provenance", "worker", "fuzz"]) {
+  for (const name of ["check", "advisories", "wasm", "provenance", "avif", "worker", "fuzz"]) {
     assert.match(job(name), /uses: \.\/\.github\/actions\/shared-checkout/, `job ${name}`);
   }
 });

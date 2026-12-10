@@ -43,11 +43,14 @@ test("the publish job attests both tarballs with a pinned action and the minimum
   assert.ok(publish.indexOf("attest-build-provenance") < publish.indexOf("gh release create"));
 });
 
-test("the provenance package is a third release asset: checked, summed, attested and published", () => {
+test("the provenance and avif packages are release assets: checked, summed, attested and published", () => {
   const publish = job("publish");
-  assert.match(publish, /test "\$\(ls \| wc -l\)" -eq 6/);
+  assert.match(publish, /test "\$\(ls \| wc -l\)" -eq 8/);
   assert.match(publish, /sha256sum --check "image-forge-provenance-v\$\{VERSION\}\.tgz\.sha256"/);
   assert.match(publish, /^ {12}dist\/image-forge-provenance-v\$\{\{ needs\.decide\.outputs\.version \}\}\.tgz$/m);
   assert.match(publish, /^ {12}"image-forge-provenance-v\$\{VERSION\}\.tgz" \\$/m);
-  assert.match(publish, /sha256sum "image-forge-wasm-v\$\{VERSION\}\.tgz" "image-forge-worker-v\$\{VERSION\}\.tgz" "image-forge-provenance-v\$\{VERSION\}\.tgz" > SHA256SUMS/);
+  assert.match(publish, /sha256sum --check "image-forge-avif-v\$\{VERSION\}\.tgz\.sha256"/);
+  assert.match(publish, /^ {12}dist\/image-forge-avif-v\$\{\{ needs\.decide\.outputs\.version \}\}\.tgz$/m);
+  assert.match(publish, /^ {12}"image-forge-avif-v\$\{VERSION\}\.tgz" \\$/m);
+  assert.match(publish, /sha256sum "image-forge-wasm-v\$\{VERSION\}\.tgz" "image-forge-worker-v\$\{VERSION\}\.tgz" "image-forge-provenance-v\$\{VERSION\}\.tgz" "image-forge-avif-v\$\{VERSION\}\.tgz" > SHA256SUMS/);
 });

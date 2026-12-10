@@ -321,7 +321,8 @@ fn format_list() -> Vec<FormatInfo> {
 }
 
 /// Every format core knows, with what core can read and write. AVIF is write-only here:
-/// the browser decodes AVIF (`createImageBitmap`) and passes the pixels to `convertRgba`.
+/// the browser decodes AVIF (`createImageBitmap`) and passes the pixels to `convertRgba`. AVIF *output* is not in
+/// this package (built without the encoder): it is `encodeAvif` of the `image-forge-avif` package.
 #[wasm_bindgen(unchecked_return_type = "FormatInfo[]")]
 pub fn formats() -> JsValue {
     // `FormatInfo` holds only strings and bools; serialisation cannot fail, and if it
@@ -526,6 +527,17 @@ pub fn convert_rgba(
     #[wasm_bindgen(unchecked_param_type = "Options")] options: &JsValue,
 ) -> Result<Vec<u8>, JsError> {
     let opts = self::options(options).map_err(throw)?;
+    let img = prepared_rgba(rgba, width, height, &opts)?;
+    image_forge_core::encode(&img, &opts).map_err(|e| throw(e.code()))
+}
+
+/// Validate and copy browser-decoded pixels, then orient/resize/flatten them like any other input.
+fn prepared_rgba(
+    rgba: &JsValue,
+    width: &JsValue,
+    height: &JsValue,
+    opts: &Options,
+) -> Result<image_forge_core::RgbaImage, JsError> {
     let limits = Limits::default();
     let src = byte_array(rgba).map_err(throw)?;
     let (width, height) = (
@@ -535,9 +547,27 @@ pub fn convert_rgba(
     let len = src.length(); // read once
     rgba_len(u64::from(len), width, height, &limits).map_err(throw)?;
     let pixels = copy_in(&src, len).map_err(throw)?;
-    let img = image_forge_core::prepare_rgba(pixels, width, height, &opts, &limits)
-        .map_err(|e| throw(e.code()))?;
-    image_forge_core::encode(&img, &opts).map_err(|e| throw(e.code()))
+    image_forge_core::prepare_rgba(pixels, width, height, opts, &limits)
+        .map_err(|e| throw(e.code()))
+}
+
+/// Like `prepare`, for pixels the browser decoded (AVIF input): applies the resize box, so the result can go to
+/// an encoder that lives elsewhere (the AVIF package).
+#[wasm_bindgen(js_name = prepareRgba, unchecked_return_type = "Prepared")]
+pub fn prepare_rgba(
+    #[wasm_bindgen(unchecked_param_type = "Uint8Array")] rgba: &JsValue,
+    #[wasm_bindgen(unchecked_param_type = "number")] width: &JsValue,
+    #[wasm_bindgen(unchecked_param_type = "number")] height: &JsValue,
+    #[wasm_bindgen(unchecked_param_type = "Options")] options: &JsValue,
+) -> Result<JsValue, JsError> {
+    let opts = self::options(options).map_err(throw)?;
+    let img = prepared_rgba(rgba, width, height, &opts)?;
+    to_js(&Prepared {
+        width: img.width(),
+        height: img.height(),
+        rgba: Bytes(img.as_raw()),
+    })
+    .map_err(throw)
 }
 
 #[cfg(test)]

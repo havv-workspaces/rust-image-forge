@@ -14,10 +14,12 @@
 
 use std::io::Cursor;
 
+#[cfg(feature = "avif-encode")]
+use image::codecs::avif::AvifEncoder;
 use image::codecs::{
-    avif::AvifEncoder, bmp::BmpEncoder, gif::GifEncoder, ico::IcoEncoder, jpeg::JpegEncoder,
-    png::PngDecoder, png::PngEncoder, pnm::PnmEncoder, qoi::QoiEncoder, tga::TgaEncoder,
-    tiff::TiffEncoder, webp::WebPEncoder,
+    bmp::BmpEncoder, gif::GifEncoder, ico::IcoEncoder, jpeg::JpegEncoder, png::PngDecoder,
+    png::PngEncoder, pnm::PnmEncoder, qoi::QoiEncoder, tga::TgaEncoder, tiff::TiffEncoder,
+    webp::WebPEncoder,
 };
 use image::metadata::Orientation;
 use image::{DynamicImage, ExtendedColorType, ImageDecoder, ImageEncoder, ImageError, RgbaImage};
@@ -30,6 +32,7 @@ use crate::{ForgeError, Format, Limits, Options, color, probe, resize, svg};
 const PNG_META_BUDGET: u64 = 8 << 20;
 /// ICO targets are at most 256x256 (format limit).
 const ICO_MAX_SIDE: u32 = 256;
+#[cfg(feature = "avif-encode")]
 const AVIF_SPEED: u8 = 6;
 const GIF_SPEED: i32 = 10;
 /// AVIF output is refused above this many pixels (and above `Limits::max_pixels`).
@@ -474,6 +477,7 @@ pub fn encode(img: &RgbaImage, opts: &Options) -> Result<Vec<u8>, ForgeError> {
         Format::WebP => {
             WebPEncoder::new_lossless(&mut out).write_image(rgba, w, h, ExtendedColorType::Rgba8)
         }
+        #[cfg(feature = "avif-encode")]
         Format::Avif => {
             check_avif_size(w, h, AVIF_MAX_ENCODE_PIXELS)?;
             AvifEncoder::new_with_speed_quality(&mut out, AVIF_SPEED, q).write_image(
@@ -482,6 +486,14 @@ pub fn encode(img: &RgbaImage, opts: &Options) -> Result<Vec<u8>, ForgeError> {
                 h,
                 ExtendedColorType::Rgba8,
             )
+        }
+        // Built without the encoder (the browser's main package): AVIF output lives in `image-forge-avif`.
+        #[cfg(not(feature = "avif-encode"))]
+        Format::Avif => {
+            return Err(ForgeError::Unsupported {
+                format: Format::Avif,
+                write: true,
+            });
         }
         Format::Gif => GifEncoder::new_with_speed(&mut out, GIF_SPEED).write_image(
             rgba,
@@ -518,6 +530,14 @@ pub fn encode(img: &RgbaImage, opts: &Options) -> Result<Vec<u8>, ForgeError> {
 /// would exceed `min(limits.max_pixels, AVIF_MAX_ENCODE_PIXELS)`; for raster input this is
 /// decided from the header (and the resize box) before anything is decoded.
 pub fn convert(bytes: &[u8], opts: &Options, limits: &Limits) -> Result<Vec<u8>, ForgeError> {
+    // Built without the AVIF encoder: refuse before probing or decoding anything.
+    #[cfg(not(feature = "avif-encode"))]
+    if opts.target == Format::Avif {
+        return Err(ForgeError::Unsupported {
+            format: Format::Avif,
+            write: true,
+        });
+    }
     let avif_cap = limits.max_pixels.min(AVIF_MAX_ENCODE_PIXELS);
     if opts.target == Format::Avif {
         let p = probe(bytes, limits)?;

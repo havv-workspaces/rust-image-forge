@@ -90,8 +90,13 @@ impl Format {
         !matches!(self, Self::Avif)
     }
 
-    /// Whether core can encode it. SVG is input-only.
+    /// Whether this build of core can encode it. SVG is input-only; AVIF needs the `avif-encode` feature (the
+    /// browser's main package is built without it and the AVIF package encodes instead).
     pub fn core_writes(self) -> bool {
-        !matches!(self, Self::Svg)
+        match self {
+            Self::Svg => false,
+            Self::Avif => cfg!(feature = "avif-encode"),
+            _ => true,
+        }
     }
 }
