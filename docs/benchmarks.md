@@ -184,6 +184,24 @@ plans 24 bytes per pixel (decode peak, a working or resized copy, and room for t
 used) above 1,342,177,280 bytes (1.25 GiB), under the browser package's 2 GiB memory cap. These are the
 planned sizes from `planned_bytes`; peak memory was not measured here.
 
+## Moving scene backgrounds (web UI, main thread)
+
+The web UI draws a small moving layer behind the page (`react/apps/image-forge`, `src/theme/motion/`). One canvas,
+at most 30 frames a second (15 while a conversion or an AI job runs), stopped while the tab is hidden, under reduced
+motion and under Save-Data. Measured with `scripts/motion-bench.mjs` (Edge, 1440 x 900, CDP `TaskDuration` of the
+main thread over 5 s with the motion running, minus 5 s with it stopped, divided by the frames drawn; GPU compositing
+is not included):
+
+| Scene | Frames per second | Main thread per frame | Main thread per second (stopped / moving) |
+|---|---|---|---|
+| Notebook | 30.2 | 0.25 ms | 0.2 ms / 7.8 ms |
+| Workshop | 30.2 | 0.32 ms | 0.2 ms / 9.9 ms |
+| Starry night | 30.2 | 0.23 ms | 0.2 ms / 7.2 ms |
+| Terminal | 30.2 | 0.29 ms | 0.2 ms / 9.1 ms |
+
+The budget is 2 ms per frame. Each scene's code is its own lazy chunk of 0.6 to 0.8 KB gzip (limit 8 KB,
+`scripts/chunk-size.mjs`). One run on one laptop (2026-12-11): read the numbers as an order of magnitude.
+
 ## Fuzzing
 
 The libFuzzer targets (`fuzz/`) run in CI only. A deterministic mutation smoke test
