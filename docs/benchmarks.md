@@ -112,6 +112,41 @@ only here, so no native-to-wasm factor is claimed for it. The older indication a
 per megapixel, taken under Node) is superseded by this table: the AVIF rows are about 3.5 s per
 megapixel in the browser.
 
+## AVIF with threads (browser)
+
+Same machine and method as the browser table above (Microsoft Edge 158, 12 logical cores, a worker as in the app,
+the first call is a warm-up, `e2e/bench-avif-mt.mjs` in the web repository), 2026-12-10. Both packages encode the
+same RGBA pixels at quality 80, speed 6: `image-forge-avif` (one thread) and `image-forge-avif-mt` (rav1e over a
+rayon pool of Web Workers on one shared wasm memory). Two runs per case up to 4 MP, one run at 12 MP.
+
+| Threads | PNG 1155x866 (1 MP) | PNG 2309x1732 (4 MP) | PNG 4000x3000 (12 MP) |
+|---|---|---|---|
+| 1 (stable package) | 3826 ms | 14811 ms | 46069 ms |
+| 2 | 2151 ms (1.8x) | 8038 ms (1.8x) | not measured |
+| 4 | 1229 ms (3.1x) | 4821 ms (3.1x) | 14705 ms (3.1x) |
+| 8 | 910 ms (4.2x) | 3632 ms (4.1x) | not measured |
+
+The output size stays within 0.4 % of the single-thread file (rav1e splits the frame into tiles, so the bytes
+differ slightly). Wasm heap after the 12 MP run: 554 MiB with 4 threads against 385 MiB with one, under the 1 GiB
+maximum. The package needs a cross-origin-isolated page; see `docs/threads.md`.
+
+## On-device AI (browser)
+
+Measured 2026-12-10 in Microsoft Edge 158 on the same machine as above (NVIDIA GPU, 12 logical cores), the real pinned
+models (`models.lock` in the web repository), onnxruntime-web 1.31.1, a cross-origin-isolated page, wasm with 4 threads,
+warm runs (the first run adds shader compilation, about 0.1 to 1 s once). The model run only: decoding, mask
+compositing and PNG encoding are not included here.
+
+| Job | Input to the model | WebGPU | wasm (CPU) |
+|---|---|---|---|
+| Remove background (IS-Net general use) | one 1024x1024 tensor, whatever the picture size | 210 ms | 3.0 s |
+| Upscale (realesr-general-x4v3), one interior tile | 288x288 px (a 256 px core plus 16 px padding each side) | 70 ms | 2.2 s |
+
+An upscale runs one such tile per 256x256 px of the input, so the model time is roughly 15 tiles per input megapixel:
+about 1.1 s per megapixel on WebGPU and about 34 s per megapixel on the CPU fallback (edge tiles are smaller, so a real
+picture is a little faster). A 1 MP picture at 4x (a 16 MP result, the limit) is therefore about 1 s on a GPU and half
+a minute on the CPU path, which the 300 s job limit allows.
+
 ## ZIP of many outputs (web repository, Node)
 
 Measured under Node (not in a browser), 2026-12-10, same machine, with the web repository's

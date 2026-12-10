@@ -3,6 +3,10 @@
 use js_sys::{ArrayBuffer, Uint8Array, Uint8ClampedArray};
 use wasm_bindgen::prelude::*;
 
+#[cfg(feature = "threads")]
+#[allow(unused_imports)] // re-exported for the generated glue (`initThreadPool`)
+pub use wasm_bindgen_rayon::init_thread_pool;
+
 use crate::{Code, check_len, encode_avif as encode};
 
 #[wasm_bindgen(typescript_custom_section)]

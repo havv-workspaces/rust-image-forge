@@ -758,6 +758,233 @@ pub fn prepare_rgba(
     .map_err(throw)
 }
 
+// ---- on-device AI helpers: cut-out masks, tile plans, stitching ----
+
+#[wasm_bindgen(typescript_custom_section)]
+const TS_AI_TYPES: &str = r#"
+/** One tile of a plan: the core region and the padding read around it on sides that have a neighbour. */
+export interface TileSpec {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  padL: number;
+  padT: number;
+  padR: number;
+  padB: number;
+}
+"#;
+
+/// A tile object from JS, field by field: a plain object whose eight fields are integers in `0..=u32::MAX`.
+fn tile_spec(value: &JsValue) -> Result<image_forge_core::tiles::Tile, Code> {
+    plain_object(value).map_err(|_| corrupt("tile is not a plain object"))?;
+    let field = |key: &str| -> Result<u32, Code> {
+        let v = Reflect::get(value, &JsValue::from_str(key))
+            .map_err(|_| corrupt("tile field unreadable"))?;
+        dimension(&v)
+    };
+    Ok(image_forge_core::tiles::Tile {
+        x: field("x")?,
+        y: field("y")?,
+        w: field("w")?,
+        h: field("h")?,
+        pad_l: field("padL")?,
+        pad_t: field("padT")?,
+        pad_r: field("padR")?,
+        pad_b: field("padB")?,
+    })
+}
+
+/// Alpha of straight RGBA8 pixels multiplied by an 8-bit `mask` (`maskW x maskH`, 255 = keep) that is upsampled
+/// bilinearly to the image size and softened by a box blur of `feather` pixels (0 = none, at most 64). Colour is
+/// never touched. Sizes are checked before anything is copied into wasm memory.
+#[wasm_bindgen(js_name = applyMask)]
+pub fn apply_mask(
+    #[wasm_bindgen(unchecked_param_type = "Uint8Array")] rgba: &JsValue,
+    #[wasm_bindgen(unchecked_param_type = "number")] width: &JsValue,
+    #[wasm_bindgen(unchecked_param_type = "number")] height: &JsValue,
+    #[wasm_bindgen(unchecked_param_type = "Uint8Array")] mask: &JsValue,
+    #[wasm_bindgen(unchecked_param_type = "number")] mask_w: &JsValue,
+    #[wasm_bindgen(unchecked_param_type = "number")] mask_h: &JsValue,
+    #[wasm_bindgen(unchecked_param_type = "number")] feather: &JsValue,
+) -> Result<Vec<u8>, JsError> {
+    let limits = Limits::default();
+    let src = byte_array(rgba).map_err(throw)?;
+    let mask_src = byte_array(mask).map_err(throw)?;
+    let (w, h, mw, mh, feather) = (
+        dimension(width).map_err(throw)?,
+        dimension(height).map_err(throw)?,
+        dimension(mask_w).map_err(throw)?,
+        dimension(mask_h).map_err(throw)?,
+        dimension(feather).map_err(throw)?,
+    );
+    let (len, mask_len) = (src.length(), mask_src.length()); // read once
+    rgba_len(u64::from(len), w, h, &limits).map_err(throw)?;
+    // the mask is an 8-bit plane: its own size is bounded like an image's, and it must match its declared size
+    let mask_pixels = u64::from(mw) * u64::from(mh);
+    if mask_pixels > limits.max_pixels {
+        return Err(throw(
+            ForgeError::TooManyPixels {
+                pixels: mask_pixels,
+            }
+            .code(),
+        ));
+    }
+    if mask_pixels == 0 || u64::from(mask_len) != mask_pixels {
+        return Err(throw(corrupt("mask length mismatch")));
+    }
+    let pixels = copy_in(&src, len).map_err(throw)?;
+    let mask_bytes = copy_in(&mask_src, mask_len).map_err(throw)?;
+    image_forge_core::apply_mask(&pixels, w, h, &mask_bytes, mw, mh, feather)
+        .map_err(|e| throw(e.code()))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TileOut {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    pad_l: u32,
+    pad_t: u32,
+    pad_r: u32,
+    pad_b: u32,
+}
+
+/// Row-major tiles of at most `tile x tile` core pixels (`tile` is raised to 16) with `overlap` pixels of padding
+/// on sides that have a neighbour; the cores cover the image exactly once.
+#[wasm_bindgen(js_name = tilePlan, unchecked_return_type = "TileSpec[]")]
+pub fn tile_plan(
+    #[wasm_bindgen(unchecked_param_type = "number")] width: &JsValue,
+    #[wasm_bindgen(unchecked_param_type = "number")] height: &JsValue,
+    #[wasm_bindgen(unchecked_param_type = "number")] tile: &JsValue,
+    #[wasm_bindgen(unchecked_param_type = "number")] overlap: &JsValue,
+) -> Result<JsValue, JsError> {
+    let (w, h, tile, overlap) = (
+        dimension(width).map_err(throw)?,
+        dimension(height).map_err(throw)?,
+        dimension(tile).map_err(throw)?,
+        dimension(overlap).map_err(throw)?,
+    );
+    let pixels = u64::from(w) * u64::from(h);
+    if pixels > Limits::default().max_pixels {
+        return Err(throw(ForgeError::TooManyPixels { pixels }.code()));
+    }
+    let tiles: Vec<TileOut> = image_forge_core::tiles::plan(w, h, tile, overlap)
+        .into_iter()
+        .map(|t| TileOut {
+            x: t.x,
+            y: t.y,
+            w: t.w,
+            h: t.h,
+            pad_l: t.pad_l,
+            pad_t: t.pad_t,
+            pad_r: t.pad_r,
+            pad_b: t.pad_b,
+        })
+        .collect();
+    to_js(&tiles).map_err(throw)
+}
+
+/// Collects the outputs of a per-tile model (upscaling) into one image that lives in wasm memory: only the tiles
+/// cross the boundary, never the whole destination. Each tile's output is the model result for the padded tile at
+/// `srcScale`; the core is cropped out and, when `srcScale` is a multiple of `dstScale`, averaged down to it.
+#[wasm_bindgen]
+pub struct Stitcher {
+    dst: Vec<u8>,
+    width: u32,
+    height: u32,
+    src_scale: u32,
+    dst_scale: u32,
+}
+
+#[wasm_bindgen]
+impl Stitcher {
+    #[wasm_bindgen(constructor)]
+    pub fn new(
+        #[wasm_bindgen(unchecked_param_type = "number")] width: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] height: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] src_scale: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] dst_scale: &JsValue,
+    ) -> Result<Stitcher, JsError> {
+        let (width, height, src_scale, dst_scale) = (
+            dimension(width).map_err(throw)?,
+            dimension(height).map_err(throw)?,
+            dimension(src_scale).map_err(throw)?,
+            dimension(dst_scale).map_err(throw)?,
+        );
+        if width == 0 || height == 0 {
+            return Err(throw(corrupt("image has a zero dimension")));
+        }
+        if src_scale == 0
+            || dst_scale == 0
+            || src_scale > image_forge_core::MAX_SCALE
+            || src_scale < dst_scale
+            || !src_scale.is_multiple_of(dst_scale)
+        {
+            return Err(throw(corrupt("scales must divide")));
+        }
+        let pixels = u64::from(width) * u64::from(height);
+        if pixels > Limits::default().max_pixels {
+            return Err(throw(ForgeError::TooManyPixels { pixels }.code()));
+        }
+        let bytes = usize::try_from(pixels * 4)
+            .map_err(|_| throw(ForgeError::TooLarge { bytes: pixels * 4 }.code()))?;
+        let mut dst = Vec::new();
+        dst.try_reserve_exact(bytes)
+            .map_err(|_| throw(ForgeError::TooLarge { bytes: pixels * 4 }.code()))?;
+        dst.resize(bytes, 0);
+        Ok(Stitcher {
+            dst,
+            width,
+            height,
+            src_scale,
+            dst_scale,
+        })
+    }
+
+    /// Writes one tile. `tileRgba` is straight RGBA8 of `(padL + w + padR) * srcScale` by `(padT + h + padB) * srcScale`.
+    pub fn add(
+        &mut self,
+        #[wasm_bindgen(unchecked_param_type = "Uint8Array")] tile_rgba: &JsValue,
+        #[wasm_bindgen(unchecked_param_type = "TileSpec")] tile: &JsValue,
+    ) -> Result<(), JsError> {
+        let spec = tile_spec(tile).map_err(throw)?;
+        let src = byte_array(tile_rgba).map_err(throw)?;
+        let len = src.length();
+        // the expected size is computed from the tile before the copy; a wrong length never reaches wasm memory
+        let s = u64::from(self.src_scale);
+        let expect = (u64::from(spec.pad_l) + u64::from(spec.w) + u64::from(spec.pad_r))
+            .checked_mul(s)
+            .and_then(|a| {
+                (u64::from(spec.pad_t) + u64::from(spec.h) + u64::from(spec.pad_b))
+                    .checked_mul(s)
+                    .and_then(|b| a.checked_mul(b))
+            })
+            .and_then(|n| n.checked_mul(4));
+        if expect != Some(u64::from(len)) {
+            return Err(throw(corrupt("tile length mismatch")));
+        }
+        let pixels = copy_in(&src, len).map_err(throw)?;
+        image_forge_core::stitch_tile(
+            &mut self.dst,
+            self.width,
+            self.height,
+            &pixels,
+            &spec,
+            self.src_scale,
+            self.dst_scale,
+        )
+        .map_err(|e| throw(e.code()))
+    }
+
+    /// The finished straight RGBA8 image; the stitcher is consumed.
+    pub fn finish(self) -> Vec<u8> {
+        self.dst
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
