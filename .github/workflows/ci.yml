@@ -58,7 +58,7 @@ jobs:
       - uses: ./.github/actions/shared-checkout
         with:
           ssh-key: ${{ secrets.RUST_SHARED_DEPLOY_KEY }}
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (no version tags; toolchain is set by input)
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (no version tags; toolchain is set by input)
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: rustfmt, clippy
@@ -101,7 +101,7 @@ jobs:
       - uses: ./.github/actions/shared-checkout
         with:
           ssh-key: ${{ secrets.RUST_SHARED_DEPLOY_KEY }}
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (no version tags; toolchain is set by input)
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (no version tags; toolchain is set by input)
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -122,7 +122,7 @@ jobs:
       - uses: ./.github/actions/shared-checkout
         with:
           ssh-key: ${{ secrets.RUST_SHARED_DEPLOY_KEY }}
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (no version tags; toolchain is set by input)
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (no version tags; toolchain is set by input)
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: wasm32-unknown-unknown
@@ -198,7 +198,7 @@ jobs:
       - uses: ./.github/actions/shared-checkout
         with:
           ssh-key: ${{ secrets.RUST_SHARED_DEPLOY_KEY }}
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (no version tags; toolchain is set by input)
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (no version tags; toolchain is set by input)
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: wasm32-unknown-unknown
@@ -270,7 +270,7 @@ jobs:
       - uses: ./.github/actions/shared-checkout
         with:
           ssh-key: ${{ secrets.RUST_SHARED_DEPLOY_KEY }}
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (no version tags; toolchain is set by input)
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (no version tags; toolchain is set by input)
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: wasm32-unknown-unknown
@@ -356,7 +356,7 @@ jobs:
           # rust-toolchain.toml pins stable 1.100.1 and rustup prefers it to the installed default: this wins
           # over the file for every later step (install, wasm-pack, cargo).
           echo "RUSTUP_TOOLCHAIN=$NIGHTLY" >> "$GITHUB_ENV"
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (no version tags; toolchain is set by input)
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (no version tags; toolchain is set by input)
         with:
           toolchain: ${{ steps.nightly.outputs.toolchain }}
           targets: wasm32-unknown-unknown
@@ -430,7 +430,7 @@ jobs:
       - uses: ./.github/actions/shared-checkout
         with:
           ssh-key: ${{ secrets.RUST_SHARED_DEPLOY_KEY }}
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (no version tags; toolchain is set by input)
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (no version tags; toolchain is set by input)
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: clippy
@@ -517,7 +517,7 @@ jobs:
       - uses: ./.github/actions/shared-checkout
         with:
           ssh-key: ${{ secrets.RUST_SHARED_DEPLOY_KEY }}
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (no version tags; toolchain is set by input)
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (no version tags; toolchain is set by input)
         with:
           # Floating nightly on purpose (libFuzzer needs it); the fuzz job is not a release gate.
           toolchain: nightly
