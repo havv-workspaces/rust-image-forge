@@ -44,7 +44,7 @@ jobs:
           v="$(tr -d '[:space:]' < rust-toolchain-nightly.txt)"
           [[ "$v" =~ ^nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || { echo "rust-toolchain-nightly.txt must be nightly-YYYY-MM-DD" >&2; exit 1; }
           echo "toolchain=$v" >> "$GITHUB_OUTPUT"
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (no version tags; toolchain is set by input)
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (no version tags; toolchain is set by input)
         with:
           toolchain: ${{ steps.nightly.outputs.toolchain }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
