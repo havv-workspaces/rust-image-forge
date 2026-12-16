@@ -145,7 +145,9 @@ Worker không phục vụ file tĩnh. Nền tảng phục vụ asset TRƯỚC kh
 
 ### Build và test trên Windows (không cần Docker)
 
-Mọi thứ chạy native (PowerShell hoặc Git Bash). Cần có: Rust 1.100.1 với target `wasm32-unknown-unknown` (ghim trong `rust-toolchain.toml`; rustup tự cài khi dùng lần đầu), `cargo install --locked wasm-pack --version 0.15.1`, `cargo install --locked worker-build --version 0.9.0`, `cargo install --locked cargo-deny --version 0.22.3` (các phiên bản CI dùng), Node.js 22 trở lên, và `wrangler` (npm) để chạy Worker local. Nên đặt thư mục build trên ổ nhanh, ví dụ `CARGO_TARGET_DIR=C:/cargo-target/image-forge`.
+Mọi thứ chạy native (PowerShell hoặc Git Bash). Cần có: Rust 1.100.1 với target `wasm32-unknown-unknown` (ghim trong `rust-toolchain.toml`; rustup tự cài khi dùng lần đầu), `cargo install --locked wasm-pack --version 0.15.1`, `cargo install --locked worker-build --version 0.9.0`, `cargo install --locked cargo-deny --version 0.22.3` (các phiên bản CI dùng), Node.js 22 trở lên, và `wrangler` (npm) để chạy Worker local. Thư mục build mặc định là `./target` và lớn rất nhanh (đủ bộ debug, release và wasm32 từng đạt khoảng 33 GB trước khi `[profile.dev]` được giảm xuống `debug = "line-tables-only"`), nên hãy chọn chỗ đặt: ổ cơ chạy build chậm hơn, ổ hệ thống nhỏ thì dễ đầy. Có thể trỏ `CARGO_TARGET_DIR` sang ổ còn nhiều chỗ, ví dụ `CARGO_TARGET_DIR=D:/cargo-target/image-forge`.
+
+Dọn bằng `make size` (dung lượng theo từng profile), `make clean-old` (bỏ cache incremental và profile debug của wasm32, vì dựng lại rẻ) hoặc `make clean` (xoá cả thư mục build; lần build sau biên dịch lại toàn bộ). Hãy dừng build đang chạy trước; các lệnh này từ chối chạy khi phát hiện `cargo` đang hoạt động (nếu nền tảng cho phép phát hiện).
 
 ```
 cargo fmt --check

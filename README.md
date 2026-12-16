@@ -145,7 +145,9 @@ The Worker does not serve static files. The platform serves assets BEFORE the Wo
 
 ### Build and test on Windows (no Docker)
 
-Everything runs natively (PowerShell or Git Bash). Prerequisites: Rust 1.100.1 with the `wasm32-unknown-unknown` target (pinned in `rust-toolchain.toml`; rustup installs it on first use), `cargo install --locked wasm-pack --version 0.15.1`, `cargo install --locked worker-build --version 0.9.0`, `cargo install --locked cargo-deny --version 0.22.3` (the versions CI uses), Node.js 22 or newer, and `wrangler` (npm) for the local Worker run. Use a fast disk for the build output, for example `CARGO_TARGET_DIR=C:/cargo-target/image-forge`.
+Everything runs natively (PowerShell or Git Bash). Prerequisites: Rust 1.100.1 with the `wasm32-unknown-unknown` target (pinned in `rust-toolchain.toml`; rustup installs it on first use), `cargo install --locked wasm-pack --version 0.15.1`, `cargo install --locked worker-build --version 0.9.0`, `cargo install --locked cargo-deny --version 0.22.3` (the versions CI uses), Node.js 22 or newer, and `wrangler` (npm) for the local Worker run. Build output goes to `./target` by default and gets large (a full debug, release and wasm32 set reached about 33 GB before `[profile.dev]` was trimmed to `debug = "line-tables-only"`), so check where it lives: a spinning disk builds slower, a small system drive fills up. You can point `CARGO_TARGET_DIR` at any disk you have room on, for example `CARGO_TARGET_DIR=D:/cargo-target/image-forge`.
+
+Clean up with `make size` (size per profile), `make clean-old` (drops incremental caches and the wasm32 debug profile, which are cheap to rebuild) or `make clean` (removes the whole build directory; the next build compiles everything again). Stop any running build first; the targets refuse to run while `cargo` is active on a platform where they can detect it.
 
 ```
 cargo fmt --check
